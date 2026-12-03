@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Booking Automation - Montbell</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="core.js"></script>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--tx:#1b1f24;--mu:#667085;--bd:#d9dde3;--ac:#1f3864;--ok:#157f3b;--bad:#b42318}
+@media(prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1d2128;--tx:#e8eaee;--mu:#9aa3b2;--bd:#343b46;--ac:#7aa2f7;--ok:#4ade80;--bad:#f87171}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 Arial,sans-serif;background:var(--bg);color:var(--tx)}
+main{max-width:1200px;margin:0 auto;padding:20px}h1{font-size:20px;margin:0 0 4px}.mu{color:var(--mu)}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+label{display:block;font-weight:bold;margin-bottom:4px}input[type=file]{width:100%}input[type=number],input[type=text]{padding:5px;width:90px}
+button,select{padding:8px 14px;border-radius:6px;border:1px solid var(--bd);background:var(--card);color:var(--tx);cursor:pointer}
+button.p{background:var(--ac);color:#fff;border-color:var(--ac)}button:disabled{opacity:.5}.tabs button{margin-right:6px}.tabs button.on{background:var(--ac);color:#fff}
+.chips span{display:inline-block;margin:0 8px 6px 0;padding:4px 10px;border-radius:14px;border:1px solid var(--bd)}
+.ok{color:var(--ok);font-weight:bold}.bad{color:var(--bad);font-weight:bold}
+.wrap{overflow:auto;max-height:62vh}table{border-collapse:collapse;width:100%}th,td{border:1px solid var(--bd);padding:4px 8px;text-align:left;white-space:nowrap}
+th{position:sticky;top:0;background:var(--ac);color:#fff}td.n{text-align:right}td.w{white-space:normal;min-width:280px}#msg{margin:10px 0 0}
+#il{width:100%;margin-top:6px}@media print{.noprint{display:none}}
+</style></head><body><main>
+<h1>Booking Automation <small class="mu">Montbell 27SS</small></h1>
+<p class="mu noprint">Files are read in your browser only. Nothing is uploaded to any server.</p>
+<div class="tabs noprint" style="margin-bottom:12px"><button id="m1" class="on">Create booking</button><button id="m2">Check booking</button></div>
+<div class="card noprint"><div class="grid">
+<div><label>BOM (PDF)</label><input type="file" id="fb" accept=".pdf"></div>
+<div><label>Order summary (Excel)</label><input type="file" id="fo" accept=".xlsx,.xls"></div>
+<div id="dk" hidden><label>Booking to check (PDF)</label><input type="file" id="fk" accept=".pdf"></div></div>
+<p style="margin:12px 0 0"><button class="p" id="go">Load files</button><span id="msg" class="mu"></span></p></div>
+
+<div id="cv"><div class="card noprint" id="cc" hidden>
+<label>Search item code / description</label><input type="text" id="sq" style="width:260px" placeholder="e.g. 7003305 or zipper">
+<select id="il" size="8"></select>
+<p style="margin:10px 0 0">Quantity basis <select id="qb"><option value="1">1st qty</option><option value="2">2nd forecast</option><option value="12">1st + 2nd</option></select> &nbsp;
+Round up to <input type="number" id="rr" value="5" min="1"> &nbsp;Fabric (yard) round up to <input type="number" id="ry" value="1" min="1"> &nbsp;
+<button class="p" id="cr">Create booking</button></p></div>
+<div class="card" id="co" hidden><div class="noprint" style="margin-bottom:8px"><span id="ci" class="mu"></span> &nbsp;<button id="cx">Download Excel</button> <button id="cp">Print</button></div><div class="wrap" id="ct"></div></div></div>
+
+<div id="kv" hidden><div class="card noprint" id="kc" hidden>
+Round up to <input type="number" id="pr" value="5" min="1"> &nbsp;Allowed surplus % <input type="number" id="ps" value="10" min="0"> &nbsp;Shortfall tolerance <input type="number" id="pt" value="0" min="0">
+<div class="mu" style="margin-top:6px">PASS if (required, rounded up to a whole unit) - tolerance &lt;= booked &lt;= (required rounded up to the rounding value) x (1 + surplus).</div></div>
+<div class="card" id="ko" hidden><div class="chips" id="chips"></div><div class="mu" id="meta"></div>
+<div class="noprint" style="margin:8px 0"><select id="flt"><option value="all">Show all rows</option><option value="fail">Only failures</option></select> <button id="kx">Download Excel</button></div><div class="wrap" id="kt"></div></div></div>
+
+</main>
+<script>
+const $=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const V="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/",PO={cMapUrl:V+"cmaps/",cMapPacked:true,standardFontDataUrl:V+"standard_fonts/"};
+pdfjsLib.GlobalWorkerOptions.workerSrc="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+let D=null,mode=1,CR=null,CK=null,CKP=null;
+const tbl=(cols,rows,cls)=>`<table><tr>${cols.map(c=>`<th>${c}</th>`).join("")}</tr>${rows.map(r=>`<tr>${cols.map(c=>`<td class="${cls&&cls(c,r)||""}">${esc(r[c]==null?"":r[c])}</td>`).join("")}</tr>`).join("")}</table>`;
+const numc=c=>["GMT qty","GMT per order","Booked","Required","Min","Max","Book qty"].includes(c)?"n":"";
+function setMode(n){mode=n;$("m1").className=n==1?"on":"";$("m2").className=n==2?"on":"";$("dk").hidden=n==1;$("cv").hidden=n!=1;$("kv").hidden=n!=2;$("msg").textContent="";$("go").textContent=n==1?"Load files":"Load files and check"}
+$("m1").onclick=()=>setMode(1);$("m2").onclick=()=>setMode(2);
+const bytes=async f=>new Uint8Array(await f.arrayBuffer());
+$("go").onclick=async()=>{const fb=$("fb").files[0],fo=$("fo").files[0],fk=$("fk").files[0];
+if(!fb||!fo||(mode==2&&!fk)){$("msg").textContent=" Please choose all required files.";return}
+$("go").disabled=true;$("msg").textContent=" Reading files...";
+try{const bom=Core.parseBom(await Core.readPdf(pdfjsLib,await bytes(fb),PO)).filter(i=>i.group=="FACTORY");
+if(!bom.length)throw new Error("No BOM lines found - is this the Montbell BOM PDF?");
+const wb=XLSX.read(await fo.arrayBuffer()),ws=wb.Sheets["SKU breakdown"];if(!ws)throw new Error('Sheet "SKU breakdown" not found in the order file');
+const od=Core.readOrder(XLSX.utils.sheet_to_json(ws,{range:1}));if(!Object.keys(od.q1).length)throw new Error("No order rows found in SKU breakdown");
+D={bom,od,bk:null};
+if(mode==2){D.bk=Core.parseBooking(await Core.readPdf(pdfjsLib,await bytes(fk),PO));if(!D.bk.groups.length)throw new Error("No booking lines found - the PDF layout may differ from the sample");$("kc").hidden=false;runCheck();$("msg").textContent=` Read ${bom.length} BOM lines and ${D.bk.groups.length} booking lines.`}
+else{fillItems();$("cc").hidden=false;$("msg").textContent=` Read ${bom.length} FACTORY BOM lines (${new Set(bom.map(i=>i.style)).size} styles). Select an item code.`}}
+catch(e){$("msg").textContent=" Error: "+e.message}$("go").disabled=false};
+/* ---- create ---- */
+function fillItems(){const dm=Core.descMap(D.bom),g={};for(const i of D.bom)(g[i.code]=g[i.code]||new Set()).add(i.style);D.items=Object.keys(g).sort().map(c=>({c,t:`${c} - ${dm[c]} (${g[c].size} styles)`}));showItems()}
+function showItems(){const q=$("sq").value.toLowerCase();$("il").innerHTML=D.items.filter(x=>x.t.toLowerCase().includes(q)).map(x=>`<option value="${esc(x.c)}">${esc(x.t)}</option>`).join("")}
+$("sq").oninput=()=>D&&showItems();
+const CC=["Style","Color","Item name","Item code","Description","Item color","Size","Unit","GMT qty","Required","Book qty"];
+$("cr").onclick=()=>{const code=$("il").value;if(!code){$("msg").textContent=" Select an item code first.";return}
+CR=Core.createBooking(D.bom,D.od,code,$("qb").value,{r:+$("rr").value||5,ry:+$("ry").value||1});
+const tot=CR.reduce((a,r)=>a+r["Book qty"],0);$("co").hidden=false;
+$("ci").textContent=CR.length?`Item ${code}: ${CR.length} rows, ${new Set(CR.map(r=>r.Style)).size} styles, total book qty ${tot.toLocaleString()}`:"No order quantity found for this item.";
+$("ct").innerHTML=CR.length?tbl(CC,CR,numc):""};
+$("cx").onclick=()=>{if(!CR||!CR.length)return;const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(CR),"Booking");XLSX.writeFile(wb,"booking_"+CR[0]["Item code"]+".xlsx")};
+$("cp").onclick=()=>window.print();
+/* ---- check ---- */
+const KC=["Style","Color","Item name","Item color","Size","GMT qty","GMT per order","Booked","Required","Min","Max","Status","Issues"];
+function runCheck(){if(!D||!D.bk)return;CKP={r:+$("pr").value||5,ry:1,s:(+$("ps").value||0)/100,t:+$("pt").value||0};
+CK=Core.checkBooking(D.bom,D.od,D.bk,CKP);const p=CK.filter(r=>r.Status=="PASS").length,f=CK.length-p;
+const lines=new Set(CK.filter(r=>r.Status=="FAIL").map(r=>r.Style+r.Color+r["Item name"])).size;
+const tot=D.bk.groups.reduce((a,g)=>a+g.rows.reduce((b,r)=>b+r.book,0),0);
+$("ko").hidden=false;$("chips").innerHTML=`<span>Rows checked: <b>${CK.length}</b></span><span class="ok">PASS: ${p}</span><span class="${f?"bad":"ok"}">FAIL: ${f}</span><span class="mu">Booking lines with a failing row: ${lines} / ${D.bk.groups.length}</span>`;
+$("meta").textContent=`PO ${D.bk.head.po} | Book no ${D.bk.head.book} | Printed total ${D.bk.head.total} vs rows ${tot} ${String(tot)==D.bk.head.total?"(agree)":"(DIFFER)"}`;
+const rows=$("flt").value=="fail"?CK.filter(r=>r.Status=="FAIL"):CK;
+$("kt").innerHTML=tbl(KC,rows,(c,r)=>c=="Status"?(r.Status=="PASS"?"ok":"bad"):c=="Issues"?"w bad":numc(c))}
+["pr","ps","pt","flt"].forEach(i=>$(i).onchange=runCheck);
+$("kx").onclick=()=>{if(!CK)return;const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(CK),"Check");XLSX.writeFile(wb,"booking_check_report.xlsx")};
+setMode(1);
+</script></body></html>
