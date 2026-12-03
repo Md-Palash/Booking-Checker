@@ -12,7 +12,7 @@
     const pdf = await lib.getDocument(Object.assign({ data }, opts || {})).promise, pages = [];
     for (let i = 1; i <= pdf.numPages; i++) {
       const pg = await pdf.getPage(i), h = pg.getViewport({ scale: 1 }).height, tc = await pg.getTextContent();
-      pages.push(tc.items.filter(t => t.str.trim()).map(t => ({ s: t.str.trim(), x: t.transform[4], y: h - t.transform[5] })));
+      pages.push(tc.items.filter(t => t.str.trim()).map(t => ({ s: t.str.trim(), x: t.transform[4], y: h - t.transform[5], w: t.width || 0 })));
     }
     return pages;
   }
@@ -40,6 +40,15 @@
     return out;
   }
 
+  // column headers of the ERP work order; data items are assigned to the nearest header (by centre), so small layout shifts do not matter
+  const COLDEF = [["sl", /^SL$/], ["po", /^PO/], ["style", /^STYLE$/], ["fg", /^FG$/], ["name", /^ITEM NAME$/], ["code", /^PDM/], ["desc", /^DESCRIPTION$/], ["color", /^ITEM COLOR$/], ["ccode", /^COLOR$/], ["size", /^ITEM$/], ["book", /^BOOK$/], ["unit", /^UNIT$/], ["gmt", /^GMT$/], ["rem", /^REMARKS/]];
+  const DEFAULT_CENTERS = { sl: 22, po: 65, style: 121, fg: 168, name: 211, code: 274, desc: 363, color: 456, ccode: 530, size: 595, book: 650, unit: 682, gmt: 720, rem: 780 };
+  function headerCenters(pg, rem) {
+    const band = pg.filter(i => Math.abs(i.y - rem.y) <= 4), C = {};
+    for (const [k, re] of COLDEF) { const it = band.find(i => re.test(i.s)); if (it) C[k] = it.x + (it.w || 0) / 2; }
+    const need = ["sl", "style", "fg", "name", "code", "desc", "color", "size", "book", "unit", "gmt"];
+    return need.every(k => C[k] != null) ? C : DEFAULT_CENTERS;
+  }
   function parseBooking(pages) {
     const groups = [], head = {}; let cur = null;
     const all = pages.map(p => p.map(i => i.s).join(" ")).join(" ");
@@ -49,30 +58,50 @@
     for (const pg of pages) {
       const rem = pg.find(i => i.s.startsWith("REMARKS")); if (!rem) continue;
       const hb = rem.y + 20, foot = Math.max(...pg.filter(i => i.s.startsWith("POWERED")).map(i => i.y)) - 3;
+      const CT = headerCenters(pg, rem), keys = Object.keys(CT);
       for (const l of toLines(pg)) {
         if (l.y < hb || l.y >= foot) continue;
-        const t = (a, b) => l.it.filter(i => i.x >= a && i.x < b).map(i => i.s).join(" ");
-        const mid = t(560, 640); if (mid.startsWith("SUB") || mid.includes("TOTAL")) continue;
-        const sl = t(0, 40);
-        if (/^\d+$/.test(sl) && /^\d+$/.test(t(100, 140))) {
-          cur = { sl: +sl, style: t(100, 140), fg: t(150, 185), name: t(186, 256), code: t(256, 312), desc: t(312, 440), color: t(445, 520), rows: [] };
+        const cell = {};
+        for (const i of l.it) { const c = i.x + (i.w || 0) / 2; let bk = keys[0]; for (const k of keys) if (Math.abs(CT[k] - c) < Math.abs(CT[bk] - c)) bk = k; (cell[bk] = cell[bk] || []).push(i.s); }
+        const t = k => (cell[k] || []).join(" ");
+        const mid = l.it.filter(i => i.x >= CT.ccode - 30 && i.x < CT.book - 15).map(i => i.s).join(" ");
+        if (mid.startsWith("SUB") || mid.includes("TOTAL")) continue;
+        if (/^\d+$/.test(t("sl")) && /^\d+$/.test(t("style"))) {
+          cur = { sl: +t("sl"), style: t("style"), fg: t("fg"), name: t("name"), code: t("code"), desc: t("desc"), color: t("color"), rows: [] };
           groups.push(cur);
-        } else if (cur && t(186, 256)) cur.name += " " + t(186, 256);
-        const sz = t(575, 625), bq = t(635, 668), gq = t(705, 740);
-        if (cur && /^\d/.test(sz) && /^\d+$/.test(bq) && /^\d+$/.test(gq)) cur.rows.push({ size: sz, book: +bq, gmt: +gq, unit: t(668, 700).toUpperCase() });
+        } else if (cur && t("name")) cur.name += " " + t("name");
+        const sz = t("size"), bq = t("book"), gq = t("gmt");
+        if (cur && /^\d/.test(sz) && /^\d+$/.test(bq) && /^\d+$/.test(gq)) cur.rows.push({ size: sz, book: +bq, gmt: +gq, unit: t("unit").toUpperCase() });
       }
     }
     return { head, groups };
   }
 
-  function readOrder(rows) {
-    const q1 = {}, q2 = {};
-    for (const r of rows) {
-      if (r.Style === undefined || r.Style === "" || isNaN(parseInt(r.Style))) continue;
-      const k = `${parseInt(r.Style)}|${norm(r.Color)}|${String(r.Size).trim()}`;
-      q1[k] = +r["1st Qty"] || 0; q2[k] = +r["2nd Forecast"] || 0;
+  // Order file: find the sheet and header row by column NAMES (Style, Color, Size, 1st ..., 2nd ...), wherever they are.
+  const hn = s => String(s == null ? "" : s).toLowerCase().replace(/[^a-z0-9]/g, "");
+  function readOrder(sheets) {
+    let best = null;
+    for (const sh of sheets) {
+      for (let r = 0; r < Math.min(sh.rows.length, 30); r++) {
+        const H = sh.rows[r].map(hn);
+        const ci = { style: H.indexOf("style"), color: H.findIndex(h => h == "color" || h == "colour"), size: H.indexOf("size"),
+          q1: H.findIndex(h => /^1st(qty|quantity|order|forecast)?$/.test(h)), q2: H.findIndex(h => /^2nd(qty|quantity|order|forecast)?$/.test(h)) };
+        if (ci.style < 0 || ci.color < 0 || ci.size < 0 || ci.q1 < 0) continue;
+        let score = sh.rows.length - r;
+        if (/sku|breakdown|order/i.test(sh.name)) score += 1e6;
+        if (/hangtag|sms|pps|forwarder|instruction|material/i.test(sh.name)) score -= 1e6;
+        if (!best || score > best.score) best = { score, sh, r, ci };
+        break;
+      }
     }
-    return { q1, q2 };
+    if (!best) throw new Error("Could not find a sheet with Style, Color, Size and 1st Qty columns in the order file");
+    const q1 = {}, q2 = {}, { sh, r, ci } = best; let n = 0;
+    for (const row of sh.rows.slice(r + 1)) {
+      const st = parseInt(row[ci.style]), col = String(row[ci.color] == null ? "" : row[ci.color]).trim(), sz = String(row[ci.size] == null ? "" : row[ci.size]).trim();
+      if (isNaN(st) || !col || !sz) continue;
+      const k = `${st}|${norm(col)}|${sz}`; q1[k] = +row[ci.q1] || 0; q2[k] = ci.q2 >= 0 ? +row[ci.q2] || 0 : 0; n++;
+    }
+    return { q1, q2, sheet: sh.name, rows: n, has2nd: ci.q2 >= 0 };
   }
   const qty = (od, basis, k) => (basis.includes("1") ? od.q1[k] || 0 : 0) + (basis.includes("2") ? od.q2[k] || 0 : 0);
 
@@ -115,45 +144,67 @@
     const dm = descMap(bom), styles = new Set(bk.groups.map(g => g.style)), codes = [...new Set(bk.groups.map(g => g.code))];
     const exp = []; for (const c of codes) exp.push(...expand(bom, od, c, "1", styles));
     const res = [], seen = new Set();
-    const mk = (g, e, row, iss) => {
-      const booked = row ? row.book : 0, req = e ? e.required : 0;
-      const min = Math.ceil(req - 1e-9) - P.t, max = e ? roundUp(req, step(e.unit, P)) * (1 + P.s) : 0, q = [];
-      if (!e) q.push("Size not in BOM/order for this style and color");
-      else if (!row) q.push("Not booked");
-      else { if (booked < min) q.push(`Short by ${min - booked}`); if (booked > max + 1e-9) q.push(`Over limit (max ${Math.floor(max)})`); }
-      const all = [...q, ...iss];
-      if (row && e && row.gmt !== e.gmt) all.push(`GMT qty ${row.gmt} but order says ${e.gmt}`);
-      if (row && row.n > 1) all.push(`Duplicate rows for size (${row.n})`);
-      res.push({ Style: g ? g.style : e.style, Color: g ? g.fg : e.color, "Item name": g ? g.name : e.name, "Item code": g ? g.code : e.code, "Item color": g ? g.color : e.itemColor, Size: row ? row.size : e.size, Unit: e ? e.unit : "", "GMT qty": row ? row.gmt : "", "GMT per order": e ? e.gmt : "", Booked: booked, Required: e ? Math.round(req * 100) / 100 : 0, Min: e ? min : "", Max: e ? Math.floor(max) : "", Status: all.length ? "FAIL" : "PASS", Issues: all.join("; ") });
+    const mk = (g, e, row, iss, nts) => {
+      const booked = row ? row.book : 0, req = e ? e.required : 0, f = [...iss];
+      const min = e ? Math.ceil(req - 1e-9) - P.t : 0, max = e ? roundUp(req, step(e.unit, P)) * (1 + P.s) : 0;
+      if (!e) f.push({ c: "Size", m: "Size not in BOM/order for this style and color" });
+      else if (!row) f.push({ c: "Booked", m: "Not booked" });
+      else {
+        if (booked < min) f.push({ c: "Booked", m: `Short by ${min - booked}` });
+        if (booked > max + 1e-9) f.push({ c: "Booked", m: `Over limit (max ${Math.floor(max)})` });
+        if (row.gmt !== e.gmt) f.push({ c: "GMT qty", m: `GMT qty ${row.gmt} but order says ${e.gmt}` });
+      }
+      if (row && row.n > 1) f.push({ c: "Size", m: `Duplicate rows for size (${row.n})` });
+      const msgs = [...f.map(x => x.m), ...nts.map(x => "Note: " + x.m)];
+      res.push({ Style: g ? g.style : e.style, Color: g ? g.fg : e.color, "Item name": g ? g.name : e.name, Description: g ? g.desc : e.desc, "Item code": g ? g.code : e.code, "Item color": g ? g.color : e.itemColor, Size: row ? row.size : e.size, Unit: e ? e.unit : (row ? row.unit : ""), "GMT qty": row ? row.gmt : "", "GMT per order": e ? e.gmt : "", Booked: booked, Required: e ? Math.round(req * 100) / 100 : 0, Min: e ? min : "", Max: e ? Math.floor(max) : "", Status: f.length ? "FAIL" : "PASS", Issues: [...new Set(msgs)].join("; "), _bad: [...new Set(f.map(x => x.c))], _note: [...new Set(nts.map(x => x.c))] });
     };
     for (const g of bk.groups) {
-      const iss = [], cands = bom.filter(i => i.style == g.style && i.code == g.code), nm = norm(g.name).replace("ZIPPER", "");
+      const iss = [], nts = [], cands = bom.filter(i => i.style == g.style && i.code == g.code), nm = norm(g.name).replace("ZIPPER", "");
       const rem = i => norm(remarkOf(i, dm));
       let b = cands.length == 1 ? cands[0] : cands.find(i => rem(i) && nm.includes(rem(i)));
-      if (b) { const r = remarkOf(b, dm); if (r && !nm.includes(norm(r))) iss.push(`Item name "${g.name}" does not match BOM "${r}"`); }
+      if (b) { const r = remarkOf(b, dm); if (r && !nm.includes(norm(r))) iss.push({ c: "Item name", m: `Item name "${g.name}" does not match BOM "${r}"` }); }
       else if (cands.length) {
         const stem = nm.replace(/\d+$/, ""); b = cands.find(i => rem(i).replace(/\d+$/, "") && stem.endsWith(rem(i).replace(/\d+$/, "")));
-        if (b) iss.push(`Item name says "${g.name}" but BOM says "${remarkOf(b, dm)}"`);
+        if (b) iss.push({ c: "Item name", m: `Item name says "${g.name}" but BOM says "${remarkOf(b, dm)}"` });
       }
       const rows = {}; for (const r of g.rows) { const k = sk(r.size), o = rows[k] || (rows[k] = { size: r.size, book: 0, gmt: 0, n: 0, unit: r.unit }); o.book += r.book; o.gmt += r.gmt; o.n++; }
-      if (!b) { iss.push("No matching BOM FACTORY line for this style/item"); for (const k in rows) mk(g, null, rows[k], iss); continue; }
+      if (!b) { iss.push({ c: "Item name", m: "No matching BOM FACTORY line for this style/item" }); for (const k in rows) mk(g, null, rows[k], iss, nts); continue; }
       const bc = b.cols.find(c => norm(c) == norm(g.fg)), cm = mp(b.cols, b.ic);
-      if (!bc) { iss.push(`Garment color ${g.fg} not in BOM for style ${g.style}`); for (const k in rows) mk(g, null, rows[k], iss); continue; }
-      if (cm && norm(cm[bc]) != norm(g.color)) iss.push(`Item color ${g.color} but BOM says ${cm[bc]}`);
+      if (!bc) { iss.push({ c: "Color", m: `Garment color ${g.fg} not in BOM for style ${g.style}` }); for (const k in rows) mk(g, null, rows[k], iss, nts); continue; }
+      if (cm && norm(cm[bc]) != norm(g.color)) iss.push({ c: "Item color", m: `Item color ${g.color} but BOM says ${cm[bc]}` });
       const d = norm(dm[g.code]), gd = norm(g.desc);
-      if (gd && !(d.startsWith(gd) || gd.startsWith(d))) iss.push(`Description "${g.desc}" differs from BOM "${dm[g.code]}"`);
+      if (gd && !(d.startsWith(gd) || gd.startsWith(d))) nts.push({ c: "Description", m: `Description "${g.desc}" differs from BOM "${dm[g.code]}"` });
       const ex = exp.filter(e => e.style == g.style && norm(e.color) == norm(bc) && e.no == b.no); ex.forEach(e => seen.add(e));
       const exk = {}; ex.forEach(e => exk[e.sk] = e);
       for (const k of new Set([...Object.keys(rows), ...Object.keys(exk)])) {
         const gi = [...iss], row = rows[k], e = exk[k];
-        if (row && e && row.unit && row.unit != e.unit) gi.push(`Unit ${row.unit} but BOM unit is ${e.unit}`);
-        mk(g, e, row, gi);
+        if (row && e && row.unit && row.unit != e.unit) gi.push({ c: "Unit", m: `Unit ${row.unit} but BOM unit is ${e.unit}` });
+        mk(g, e, row, gi, nts);
       }
     }
-    for (const e of exp) if (!seen.has(e)) mk(null, e, null, []);
+    for (const e of exp) if (!seen.has(e)) mk(null, e, null, [], []);
     return res;
   }
 
-  const api = { norm, sk, readPdf, parseBom, parseBooking, readOrder, descMap, expand, createBooking, checkBooking };
+  // Excel report with mismatched cells in red (notes in amber). ExcelJS is passed in so this also runs in Node tests.
+  function buildCheckWorkbook(ExcelJS, rows, cols) {
+    const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet("Check");
+    ws.addRow(cols);
+    ws.getRow(1).eachCell(c => { c.font = { bold: true, color: { argb: "FFFFFFFF" } }; c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF1F3864" } }; });
+    for (const r of rows) {
+      const row = ws.addRow(cols.map(c => r[c] === undefined ? "" : r[c]));
+      cols.forEach((c, i) => {
+        const cell = row.getCell(i + 1);
+        if (r._bad.includes(c) || (c == "Status" && r.Status == "FAIL")) { cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF8CBC7" } }; cell.font = { bold: true, color: { argb: "FFB42318" } }; }
+        else if (r._note.includes(c)) cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFF1B8" } };
+        else if (c == "Status") cell.font = { bold: true, color: { argb: "FF157F3B" } };
+      });
+    }
+    cols.forEach((c, i) => ws.getColumn(i + 1).width = c == "Issues" ? 70 : c == "Description" || c == "Item name" ? 30 : 13);
+    ws.views = [{ state: "frozen", ySplit: 1 }];
+    return wb;
+  }
+
+  const api = { norm, sk, readPdf, parseBom, parseBooking, readOrder, descMap, expand, createBooking, checkBooking, buildCheckWorkbook };
   if (typeof module !== "undefined") module.exports = api; else root.Core = api;
 })(typeof self !== "undefined" ? self : this);
