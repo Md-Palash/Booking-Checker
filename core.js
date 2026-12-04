@@ -3,6 +3,7 @@
   const norm = s => String(s == null ? "" : s).toUpperCase().replace(/[^A-Z0-9]/g, "");
   const sk = s => norm(s).replace(/CM$/, "");
   const M_TO_YD = 1.0936133;
+  const num = x => { const t = String(x == null ? "" : x).replace(/,/g, "").trim(); return /^\d+(\.\d+)?$/.test(t) ? parseFloat(t) : null; };
   const uinfo = (code, u) => (u == "M" && code.startsWith("6") ? ["YD", M_TO_YD] : [u, 1]);
   const mp = (a, b) => a.length == b.length ? Object.fromEntries(a.map((k, i) => [k, b[i]]))
     : b.length == 1 ? Object.fromEntries(a.map(k => [k, b[0]]))
@@ -41,42 +42,79 @@
     return out;
   }
 
-  // column headers of the ERP work order; data items are assigned to the nearest header (by centre), so small layout shifts do not matter
-  const COLDEF = [["sl", /^SL$/], ["po", /^PO/], ["style", /^STYLE$/], ["fg", /^FG$/], ["name", /^ITEM NAME$/], ["code", /^PDM/], ["desc", /^DESCRIPTION$/], ["color", /^ITEM COLOR$/], ["ccode", /^COLOR$/], ["size", /^ITEM$/], ["book", /^BOOK$/], ["unit", /^UNIT$/], ["gmt", /^GMT$/], ["rem", /^REMARKS/]];
-  const DEFAULT_CENTERS = { sl: 22, po: 65, style: 121, fg: 168, name: 211, code: 274, desc: 363, color: 456, ccode: 530, size: 595, book: 650, unit: 682, gmt: 720, rem: 780 };
-  function headerCenters(pg, rem) {
-    const band = pg.filter(i => Math.abs(i.y - rem.y) <= 4), C = {};
-    for (const [k, re] of COLDEF) { const it = band.find(i => re.test(i.s)); if (it) C[k] = it.x + (it.w || 0) / 2; }
-    const need = ["sl", "style", "fg", "name", "code", "desc", "color", "size", "book", "unit", "gmt"];
-    return need.every(k => C[k] != null) ? C : DEFAULT_CENTERS;
+  // ---- booking PDF reader: columns are found from the header WORDS, so layouts with different/missing columns work
+  const UNITS = { PCS: "PCS", PC: "PCS", PIECE: "PCS", PIECES: "PCS", M: "M", MTR: "M", METER: "M", METERS: "M", METRE: "M", METRES: "M", YD: "YD", YDS: "YD", YARD: "YD", YARDS: "YD", ROLL: "ROLL", ROLLS: "ROLL", SET: "SET", SETS: "SET", KG: "KG", CONE: "CONE", CONES: "CONE" };
+  const unitOf = s => UNITS[norm(s)] || "";
+  const HDR = [["gmt", /GMTQTY|GARMENTQTY|GMTQUANTITY/], ["fg", /FGCOLOU?R|GARMENTCOLOU?R|GMTCOLOU?R/], ["code", /ITEMCODE|PDMDSM|MATERIALCODE|ARTICLE(NO|CODE)/], ["name", /ITEMNAME|MATERIALNAME/], ["color", /ITEMCOLOU?R|MATERIALCOLOU?R|SUPPLIERCOLOU?R|^COLOU?R$/], ["ccode", /COLOU?RCODE/],
+    ["size", /ITEMSIZE|^SIZE$/], ["desc", /DESCRIPTION|MATERIALDESC/], ["style", /^STYLE(NO)?$/], ["po", /^PONO$|^PO$/], ["unit", /^UNIT$|^UOM$/], ["rem", /REMARK/], ["book", /BOOKQTY|^QTY$|^QUANTITY$|BOOKQUANTITY|ORDERQTY|PURCHASEQTY|REQQTY/], ["sl", /^SL$|^SLNO$|^SERIAL$|^SRNO$/]];
+  const VAL = { sl: x => /^\d+$/.test(x), style: x => /^\d+$/.test(x), book: x => num(x) !== null, gmt: x => num(x) !== null, unit: x => !!unitOf(x) };
+  const LABEL = { sl: "SL", po: "PO NO", style: "Style", fg: "Garment color", name: "Item name", code: "Item code", desc: "Description", color: "Item color", ccode: "Color code", size: "Item size", book: "Qty", gmt: "GMT qty", unit: "Unit", rem: "Remarks" };
+  function headerCols(pg) {
+    const lines = toLines(pg);
+    const keyOf = txt => { const n = norm(txt); for (const [k, re] of HDR) if (re.test(n)) return k; return null; };
+    const hdrKeys = l => { const ks = new Set(); let cur = ""; let px = null;
+      for (const i of l.it) { if (px !== null && i.x - px < 7) cur += " " + i.s; else { if (cur) { const k = keyOf(cur); if (k) ks.add(k); } cur = i.s; } px = i.x + (i.w || 0); }
+      if (cur) { const k = keyOf(cur); if (k) ks.add(k); } for (const i of l.it) { const k = keyOf(i.s); if (k) ks.add(k); } return ks; };
+    const hl = lines.find(l => { const k = hdrKeys(l); return k.has("style") && k.size >= 4; });
+    if (!hl) return null;
+    const band = lines.filter(l => l.y >= hl.y - 12 && l.y <= hl.y + 14 && !(l.it.length > 3 && l.it.some(i => /^\d+$/.test(i.s)) && l !== hl && !hdrKeys(l).size));
+    const phrases = [];
+    for (const l of band) {
+      let cur = null;
+      for (const i of l.it) {
+        if (cur && i.x - (cur.x1) < 7) { cur.s += " " + i.s; cur.x1 = i.x + (i.w || 0); }
+        else { cur = { s: i.s, x0: i.x, x1: i.x + (i.w || 0), y: l.y }; phrases.push(cur); }
+      }
+    }
+    const cl = [];
+    for (const p of phrases.sort((a, b) => (a.x0 + a.x1) / 2 - (b.x0 + b.x1) / 2)) {
+      const c = (p.x0 + p.x1) / 2, last = cl[cl.length - 1];
+      if (last && Math.abs(last.c - c) <= 12) { last.ps.push(p); last.c = (last.c * (last.ps.length - 1) + c) / last.ps.length; } else cl.push({ c, ps: [p] });
+    }
+    const cols = [], seen = new Set();
+    for (const k of cl) {
+      const text = k.ps.sort((a, b) => a.y - b.y || a.x0 - b.x0).map(p => p.s).join(" "), n = norm(text);
+      let key = null; for (const [kk, re] of HDR) if (re.test(n)) { key = kk; break; }
+      if (!key || seen.has(key)) key = "x" + cols.length; else seen.add(key);
+      cols.push({ k: key, c: k.c, text });
+    }
+    return { cols, bottom: Math.max(...band.map(l => l.y)) };
   }
-  const num = x => { const t = String(x == null ? "" : x).replace(/,/g, "").trim(); return /^\d+(\.\d+)?$/.test(t) ? parseFloat(t) : null; };
+  function assignCells(items, cols) {
+    const cell = {};
+    for (const i of items) {
+      const c = i.x + (i.w || 0) / 2, order = [...cols].sort((a, b) => Math.abs(a.c - c) - Math.abs(b.c - c));
+      const col = order.find(k => !VAL[k.k] || VAL[k.k](i.s)) || cols.find(k => k.k == "rem") || order[0];
+      (cell[col.k] = cell[col.k] || []).push(i.s);
+    }
+    return cell;
+  }
   function parseBooking(pages) {
-    const groups = [], head = {}; let cur = null;
+    const groups = [], head = {}; let cur = null, H = null;
     const all = pages.map(p => p.map(i => i.s).join(" ")).join(" ");
     head.po = (all.match(/\b(STX-[\w-]+)/) || all.match(/PO REF#\s*:?\s*([A-Z]{2,}-\S+)/) || [])[1] || "";
     head.book = (all.match(/Book No\s*:\s*(\d+)/) || [])[1] || "";
-    head.total = (all.match(/TOTAL\s*:\s*(\d+)/) || [])[1] || "";
     for (const pg of pages) {
-      const rem = pg.find(i => i.s.startsWith("REMARKS")); if (!rem) continue;
-      const hb = rem.y + 20, foot = Math.max(...pg.filter(i => i.s.startsWith("POWERED")).map(i => i.y)) - 3;
-      const CT = headerCenters(pg, rem), keys = Object.keys(CT);
+      const h = headerCols(pg); if (h) { H = h; if (!head.columns) head.columns = h.cols.map(c => c.text); } if (!H) continue;
+      const bottom = h ? h.bottom + 3 : -1, fi = pg.filter(i => /^(POWERED|Term &|Term\s)/i.test(i.s)), foot = fi.length ? Math.min(...fi.map(i => i.y)) - 3 : 1e9;
+      const cols = H.cols, hasSize = cols.some(c => c.k == "size"); let live = !!h;
       for (const l of toLines(pg)) {
-        if (l.y < hb || l.y >= foot) continue;
-        const cell = {};
-        for (const i of l.it) { const c = i.x + (i.w || 0) / 2; let bk = keys[0]; for (const k of keys) if (Math.abs(CT[k] - c) < Math.abs(CT[bk] - c)) bk = k; (cell[bk] = cell[bk] || []).push(i.s); }
-        const t = k => (cell[k] || []).join(" ");
-        const mid = l.it.filter(i => i.x >= CT.ccode - 30 && i.x < CT.book - 15).map(i => i.s).join(" ");
-        if (mid.startsWith("SUB")) { if (cur) cur.sub = { book: num(t("book")), gmt: num(t("gmt")) }; continue; }
-        if (mid.includes("TOTAL")) continue;
-        if (/^\d+$/.test(t("sl")) && /^\d+$/.test(t("style"))) {
-          cur = { sl: +t("sl"), style: t("style"), fg: t("fg"), name: t("name"), code: t("code"), desc: t("desc"), color: t("color"), rows: [], sub: null };
-          groups.push(cur);
+        if (l.y <= bottom || l.y >= foot) continue;
+        const cell = assignCells(l.it, cols), t = k => (cell[k] || []).join(" ").trim();
+        if (!live) { if (/^\d+$/.test(t("style")) && (!cols.some(c => c.k == "sl") || /^\d+$/.test(t("sl")))) live = true; else continue; } // page without its own header: ignore text above the first booking line
+        if (l.it.some(i => /^SUB\s*TOTAL/i.test(i.s))) { if (cur) cur.sub = { book: num(t("book")), gmt: num(t("gmt")) }; continue; }
+        if (l.it.some(i => /^TOTAL\b/i.test(i.s))) { head.total = String(num(t("book")) == null ? "" : num(t("book"))); continue; }
+        let start = false;
+        if (/^\d+$/.test(t("style")) && (!cols.some(c => c.k == "sl") || /^\d+$/.test(t("sl")))) {
+          cur = { sl: +t("sl"), style: t("style"), fg: t("fg"), name: t("name"), code: t("code"), desc: t("desc"), color: t("color"), rows: [], sub: null }; groups.push(cur); start = true;
         } else if (cur && t("name")) cur.name += " " + t("name");
         const sz = t("size"), bq = num(t("book")), gq = num(t("gmt"));
-        if (cur && /^\d/.test(sz) && bq !== null && gq !== null) cur.rows.push({ size: sz, book: bq, gmt: gq, unit: t("unit").toUpperCase() });
+        if (cur && bq !== null && (sz !== "" || start || !hasSize)) cur.rows.push({ size: sz, book: bq, gmt: gq, unit: unitOf(t("unit")) || t("unit").toUpperCase() });
       }
     }
+    const miss = ["style", "code", "color", "book"].filter(k => !H || !H.cols.some(c => c.k == k));
+    if (!H || miss.length) throw new Error("Booking PDF: could not find the column(s) " + (H ? miss.map(k => LABEL[k]).join(", ") : "header row") + ". Detected headers: " + (head.columns || []).join(" | "));
+    head.hasFg = H.cols.some(c => c.k == "fg"); head.hasGmt = H.cols.some(c => c.k == "gmt");
     return { head, groups };
   }
 
@@ -119,12 +157,12 @@
   const remarkOf = (it, dm) => it.text.slice(dm[it.code].length).trim();
 
   // expected booking rows for one item code: style x color x BOM line x item size
-  function expand(bom, od, code, basis, styles) {
+  function expand(bom, od, code, basis, styles, uf) {
     const dm = descMap(bom), out = [];
     for (const it of bom) {
       if (it.code != code || (styles && !styles.has(it.style))) continue;
       const cm = mp(it.cols, it.ic), sm = mp(it.sizes, it.vals); if (!cm || !sm) continue;
-      const [u, f] = uinfo(code, it.unit);
+      const [u, f] = (uf || uinfo)(code, it.unit);
       for (const c of it.cols) {
         const agg = {};
         for (const s of it.sizes) { const gk = `${it.style}|${norm(c)}|${norm(s)}`, q = qty(od, basis, gk); if (!q) continue; const k = sk(sm[s]); const o = (agg[k] = agg[k] || { size: sm[s], gmt: 0, gk: [] }); o.gmt += q; o.gk.push(gk); }
@@ -137,11 +175,11 @@
     const nk = s => (isNaN(+s) ? s : String(1e6 + +s));
     return out.sort((a, b) => a.style.localeCompare(b.style) || a.color.localeCompare(b.color) || a.no - b.no || nk(a.sk).localeCompare(nk(b.sk)));
   }
-  const step = (unit, P) => (unit == "YD" ? P.ry : P.r);
+  const step = (e, P) => (String(e.code).startsWith("6") || e.unit == "YD" ? P.ry : P.r);
   const roundUp = (x, s) => Math.ceil(x / s - 1e-9) * s;
 
   function createBooking(bom, od, code, basis, P) {
-    return expand(bom, od, code, basis, null).map(e => ({ Style: e.style, Color: e.color, "Item name": e.name, "Item code": e.code, Description: e.desc, "Item color": e.itemColor, Size: e.size, Unit: e.unit, "GMT qty": e.gmt, Required: Math.round(e.required * 100) / 100, "Book qty": roundUp(e.required, step(e.unit, P)), _gk: e.gk }));
+    return expand(bom, od, code, basis, null).map(e => ({ Style: e.style, Color: e.color, "Item name": e.name, "Item code": e.code, Description: e.desc, "Item color": e.itemColor, Size: e.size, Unit: e.unit, "GMT qty": e.gmt, Required: Math.round(e.required * 100) / 100, "Book qty": roundUp(e.required, step(e, P)), _gk: e.gk }));
   }
 
   // FACTORY lines only; drops duplicate BOM lines (same style/line/code/text) and lines without a style
@@ -186,66 +224,83 @@
     let t = 0; keys.forEach(k => t += qty(od, basis, k)); return t;
   }
 
+  const convUnit = (bomU, bkU) => !bkU || bkU == bomU ? [bomU, 1] : bomU == "M" && bkU == "YD" ? ["YD", M_TO_YD] : bomU == "YD" && bkU == "M" ? ["M", 1 / M_TO_YD] : [bomU, 1];
+
   function checkBooking(bom, od, bk, P) {
-    const dm = descMap(bom), styles = new Set(bk.groups.map(g => g.style)), codes = [...new Set(bk.groups.map(g => g.code))];
-    const exp = []; for (const c of codes) exp.push(...expand(bom, od, c, "1", styles));
-    const res = [], used = new Set(), ents = {};
-    const mk = (g, e, row, iss, nts) => {
+    const dm = descMap(bom), styles = new Set(bk.groups.map(g => g.style)), codes = [...new Set(bk.groups.map(g => g.code))], hasFg = bk.groups.some(g => g.fg);
+    const bu = {}; for (const g of bk.groups) { const u = unitOf((g.rows.find(r => r.unit) || {}).unit || ""); if (u && !bu[g.code]) bu[g.code] = u; }
+    const uf = (code, u) => convUnit(u, bu[code]);
+    const exp = []; for (const c of codes) exp.push(...expand(bom, od, c, "1", styles, uf));
+    const res = [], ents = {}, covered = new Set();
+    const mk = (g, e, row, iss, nts, colorLabel) => {
       const booked = row ? row.book : 0, req = e ? e.required : 0, f = [...iss];
-      const min = e ? Math.ceil(req - 1e-9) - P.t : 0, max = e ? roundUp(req, step(e.unit, P)) * (1 + P.s) : 0;
-      if (!e) f.push({ c: "Size", m: "Size not in BOM/order for this style and color" });
+      const min = e ? Math.ceil(req - 1e-9) - P.t : 0, max = e ? roundUp(req, step(e, P)) * (1 + P.s) : 0;
+      if (!e) { if (!f.length) f.push({ c: "Size", m: "Size not in BOM/order for this style and color" }); }
       else if (!row) f.push({ c: "Booked", m: "Not booked" });
       else {
-        if (booked < min) f.push({ c: "Booked", m: `Short by ${min - booked}` });
+        if (booked < min) f.push({ c: "Booked", m: `Short by ${Math.round((min - booked) * 100) / 100}` });
         if (booked > max + 1e-9) f.push({ c: "Booked", m: `Over limit (max ${Math.floor(max)})` });
-        if (row.gmt !== e.gmt) f.push({ c: "GMT qty", m: `GMT qty ${row.gmt} but order says ${e.gmt}` });
+        if (row.gmt !== null && row.gmt !== undefined && row.gmt !== e.gmt) f.push({ c: "GMT qty", m: `GMT qty ${row.gmt} but order says ${e.gmt}` });
       }
       if (row && row.n > 1) f.push({ c: "Size", m: `Duplicate rows for size (${row.n})` });
       const msgs = [...f.map(x => x.m), ...nts.map(x => "Note: " + x.m)];
-      res.push({ Style: g ? g.style : e.style, Color: g ? g.fg : e.color, "Item name": g ? g.name : e.name, Description: g ? g.desc : e.desc, "Item code": g ? g.code : e.code, "Item color": g ? g.color : e.itemColor, Size: row ? row.size : e.size, Unit: e ? e.unit : (row ? row.unit : ""), "GMT qty": row ? row.gmt : "", "GMT per order": e ? e.gmt : "", Booked: booked, Required: e ? Math.round(req * 100) / 100 : 0, Min: e ? min : "", Max: e ? Math.floor(max) : "", Status: f.length ? "FAIL" : "PASS", Issues: [...new Set(msgs)].join("; "), _bad: [...new Set(f.map(x => x.c))], _note: [...new Set(nts.map(x => x.c))] });
+      res.push({ Style: g ? g.style : e.style, Color: colorLabel || (g && g.fg) || (e ? e.color : ""), "Item name": g ? g.name : e.name, Description: g ? g.desc : e.desc, "Item code": g ? g.code : e.code, "Item color": g ? g.color : e.itemColor, Size: row ? row.size : e.size, Unit: e ? e.unit : (row ? row.unit : ""), "GMT qty": row && row.gmt !== null ? row.gmt : "", "GMT per order": e ? e.gmt : "", Booked: booked, Required: e ? Math.round(req * 100) / 100 : 0, Min: e ? min : "", Max: e ? Math.floor(max) : "", Status: f.length ? "FAIL" : "PASS", Issues: [...new Set(msgs)].join("; "), _bad: [...new Set(f.map(x => x.c))], _note: [...new Set(nts.map(x => x.c))] });
     };
-    const agg = rs => { const o = {}; for (const r of rs) { const k = sk(r.size), x = o[k] || (o[k] = { size: r.size, book: 0, gmt: 0, n: 0, unit: r.unit }); x.book += r.book; x.gmt += r.gmt; x.n++; } return o; };
+    const agg = rs => { const o = {}; for (const r of rs) { const k = sk(r.size), x = o[k] || (o[k] = { size: r.size, book: 0, gmt: null, n: 0, unit: r.unit }); x.book += r.book; if (r.gmt !== null && r.gmt !== undefined) x.gmt = (x.gmt || 0) + r.gmt; x.n++; } return o; };
+    // BOM garment colours a booking line covers on a given BOM line: by garment colour if the booking has one, else by item colour
+    const scopeOf = (b, g) => { const cm = mp(b.cols, b.ic); return b.cols.filter(c => g.fg ? norm(c) == norm(g.fg) : cm && norm(cm[c]) == norm(g.color)); };
+    const exOf = (b, g, sc) => exp.filter(e => e.style == g.style && e.no == b.no && sc.some(c => norm(c) == norm(e.color)));
+    const sumReq = ex => ex.reduce((a, e) => a + e.required, 0);
+    const failG = (g, c, m) => { const r = agg(g.rows); for (const k in r) mk(g, null, r[k], [{ c, m }], []); };
+    const pend = [], chosen = [];
     for (const g of bk.groups) {
-      const rows = agg(g.rows), cands = bom.filter(i => i.style == g.style && i.code == g.code), fail = (c, m) => { for (const k in rows) mk(g, null, rows[k], [{ c, m }], []); };
-      if (!cands.length) { fail("Item name", `No BOM FACTORY line for style ${g.style} and item code ${g.code}`); continue; }
-      const bc = cands[0].cols.find(c => norm(c) == norm(g.fg));
-      if (!bc) { fail("Color", `Garment color ${g.fg} not in BOM for style ${g.style}`); continue; }
-      const nm = norm(g.name).replace("ZIPPER", ""), rem = i => norm(remarkOf(i, dm)); let b = null;
-      if (cands.length == 1) b = cands[0];
+      const cands = bom.filter(i => i.style == g.style && i.code == g.code);
+      if (!cands.length) { failG(g, "Item name", `No BOM FACTORY line for style ${g.style} and item code ${g.code}`); continue; }
+      if (g.fg && !cands[0].cols.some(c => norm(c) == norm(g.fg))) { failG(g, "Color", `Garment color ${g.fg} not in BOM for style ${g.style}`); continue; }
+      const nar = cands.filter(b => scopeOf(b, g).length);
+      if (!nar.length) { const have = [...new Set(cands.flatMap(b => (mp(b.cols, b.ic) ? Object.values(mp(b.cols, b.ic)) : [])))].join(", "); failG(g, "Item color", `Item color ${g.color} not in BOM for style ${g.style} (BOM has: ${have || "none"})`); continue; }
+      const nm = norm(g.name).replace("ZIPPER", ""), rem = i => norm(remarkOf(i, dm)); let b = null, viaStem = false;
+      if (nar.length == 1) b = nar[0];
       else {
-        b = cands.find(i => rem(i) && nm.includes(rem(i)));
-        if (!b) { const stem = nm.replace(/\d+$/, ""); b = cands.find(i => rem(i).replace(/\d+$/, "") && stem.endsWith(rem(i).replace(/\d+$/, ""))); }
-        if (!b) { // identify the BOM line by its sizes and garment quantities
-          let best = 0, tie = false;
-          for (const c of cands) {
-            const ex = {}; exp.filter(e => e.style == g.style && norm(e.color) == norm(bc) && e.no == c.no).forEach(e => ex[e.sk] = e.gmt);
-            let sc = 0; for (const k in rows) if (ex[k] !== undefined && ex[k] === rows[k].gmt) sc++;
-            if (sc > best) { best = sc; b = c; tie = false; } else if (sc == best && sc > 0) tie = true;
-          }
-          if (tie || !best) b = null;
-        }
+        b = nar.find(i => rem(i) && nm.includes(rem(i)));
+        if (!b) { const stem = nm.replace(/\d+$/, ""); b = nar.find(i => rem(i).replace(/\d+$/, "") && stem && stem.endsWith(rem(i).replace(/\d+$/, ""))); viaStem = !!b; }
       }
-      if (!b) { fail("Item name", "Cannot tell which BOM line this booking line belongs to (item name does not match and quantities do not identify it)"); continue; }
-      const key = `${g.style}|${norm(bc)}|${b.no}`, en = ents[key] || (ents[key] = { g, b, bc, groups: [], rows: {}, iss: [], nts: [] });
+      if (b) chosen.push({ g, b, viaStem }); else pend.push({ g, nar });
+    }
+    // booking lines whose BOM line cannot be told from the name: assign by closest quantity, one booking line per BOM line
+    const taken = new Set(chosen.map(x => `${x.g.style}|${x.b.no}|${norm(x.g.fg || x.g.color)}`)), pairs = [];
+    for (const p of pend) { const tot = p.g.rows.reduce((a, r) => a + r.book, 0); for (const b of p.nar) { const req = sumReq(exOf(b, p.g, scopeOf(b, p.g))); pairs.push({ p, b, d: req > 0 ? Math.abs(tot - req) / req : Infinity }); } }
+    pairs.sort((x, y) => x.d - y.d); const done = new Set();
+    for (const { p, b, d } of pairs) { const k = `${p.g.style}|${b.no}|${norm(p.g.fg || p.g.color)}`; if (done.has(p) || taken.has(k) || d === Infinity) continue; done.add(p); taken.add(k); chosen.push({ g: p.g, b, viaStem: false }); }
+    for (const p of pend) if (!done.has(p)) failG(p.g, "Item name", "Cannot tell which BOM line this booking line belongs to (item name does not match and quantities do not identify it)");
+    for (const { g, b, viaStem } of chosen) {
+      const sc = scopeOf(b, g), key = `${g.style}|${b.no}|${norm(g.fg || g.color)}`, en = ents[key] || (ents[key] = { g, b, sc, groups: [], rows: {}, iss: [], nts: [] });
       en.groups.push(g);
-      for (const [k, v] of Object.entries(rows)) { const x = en.rows[k] || (en.rows[k] = { size: v.size, book: 0, gmt: 0, n: 0, unit: v.unit }); x.book += v.book; x.gmt += v.gmt; x.n += v.n; if (!x.unit) x.unit = v.unit; }
-      const r0 = remarkOf(b, dm); if (r0 && !nm.includes(norm(r0))) en.nts.push({ c: "Item name", m: `Item name "${g.name}" differs from BOM "${r0}"` });
-      const cm = mp(b.cols, b.ic); if (cm && norm(cm[bc]) != norm(g.color)) en.iss.push({ c: "Item color", m: `Item color ${g.color} but BOM says ${cm[bc]}` });
+      for (const [k, v] of Object.entries(agg(g.rows))) { const x = en.rows[k] || (en.rows[k] = { size: v.size, book: 0, gmt: null, n: 0, unit: v.unit }); x.book += v.book; if (v.gmt !== null) x.gmt = (x.gmt || 0) + v.gmt; x.n += v.n; if (!x.unit) x.unit = v.unit; }
+      if (viaStem) en.nts.push({ c: "Item name", m: `Item name "${g.name}" differs from BOM "${remarkOf(b, dm)}"` });
+      const cm = mp(b.cols, b.ic); if (g.fg && cm && sc[0] && norm(cm[sc[0]]) != norm(g.color)) en.iss.push({ c: "Item color", m: `Item color ${g.color} but BOM says ${cm[sc[0]]}` });
       const d = norm(dm[g.code]), gd = norm(g.desc); if (gd && !(d.startsWith(gd) || gd.startsWith(d))) en.nts.push({ c: "Description", m: `Description "${g.desc}" differs from BOM "${dm[g.code]}"` });
-      if (g.sub) { const sb = g.rows.reduce((a, r) => a + r.book, 0), sg = g.rows.reduce((a, r) => a + r.gmt, 0);
-        if (g.sub.book !== sb || g.sub.gmt !== sg) en.iss.push({ c: "Booked", m: `Printed subtotal ${g.sub.book}/${g.sub.gmt} differs from the rows read ${sb}/${sg} - a row may be missing or misread` }); }
+      if (g.sub) { const sb = g.rows.reduce((a, r) => a + r.book, 0);
+        if (g.sub.book !== null && g.sub.book !== sb) en.iss.push({ c: "Booked", m: `Printed subtotal ${g.sub.book} differs from the rows read ${sb} - a row may be missing or misread` }); }
     }
     for (const en of Object.values(ents)) {
       if (en.groups.length > 1) en.iss.push({ c: "Item name", m: `This style/color/line is booked ${en.groups.length} times (SL ${en.groups.map(x => x.sl).join(", ")}) - quantities are added together` });
-      const ex = exp.filter(e => e.style == en.g.style && norm(e.color) == norm(en.bc) && e.no == en.b.no); ex.forEach(e => used.add(e));
-      const exk = {}; ex.forEach(e => exk[e.sk] = e);
+      const ex = exOf(en.b, en.g, en.sc); covered.add(`${en.g.style}|${en.b.no}|${norm(en.g.fg || en.g.color)}`);
+      const exk = {}; for (const e of ex) { const x = exk[e.sk] || (exk[e.sk] = { ...e, required: 0, gmt: 0 }); x.required += e.required; x.gmt += e.gmt; }
+      const label = en.g.fg || en.sc.join("+");
       for (const k of new Set([...Object.keys(en.rows), ...Object.keys(exk)])) {
         const gi = [...en.iss], row = en.rows[k], e = exk[k];
         if (row && e && row.unit && row.unit != e.unit) gi.push({ c: "Unit", m: `Unit ${row.unit} but BOM unit is ${e.unit}` });
-        mk(en.g, e, row, gi, en.nts);
+        mk(en.g, e, row, gi, en.nts, label);
       }
     }
-    for (const e of exp) if (!used.has(e)) mk(null, e, null, [], []);
+    // BOM requirements that no booking line covers
+    const miss = {};
+    for (const e of exp) {
+      const sc = hasFg ? e.color : e.itemColor, ck = `${e.style}|${e.no}|${norm(sc)}`; if (covered.has(ck)) continue;
+      const k = `${ck}|${e.sk}`, x = miss[k] || (miss[k] = { ...e, required: 0, gmt: 0, _c: new Set() }); x.required += e.required; x.gmt += e.gmt; x._c.add(e.color);
+    }
+    for (const x of Object.values(miss)) mk(null, x, null, [], [], hasFg ? "" : [...x._c].join("+"));
     return res;
   }
 
@@ -268,6 +323,6 @@
     return wb;
   }
 
-  const api = { norm, sk, readPdf, parseBom, parseBooking, readOrder, descMap, expand, createBooking, checkBooking, buildCheckWorkbook, cleanBom, audit, garmentQty };
+  const api = { norm, sk, readPdf, parseBom, parseBooking, readOrder, descMap, expand, createBooking, checkBooking, buildCheckWorkbook, cleanBom, audit, garmentQty, unitOf };
   if (typeof module !== "undefined") module.exports = api; else root.Core = api;
 })(typeof self !== "undefined" ? self : this);

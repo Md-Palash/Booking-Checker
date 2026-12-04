@@ -46,7 +46,7 @@ Round up to <input type="number" id="rr" value="5" min="1"> &nbsp;Fabric (yard) 
 
 <div id="kv" hidden><div class="card noprint" id="kc" hidden>
 Round up to <input type="number" id="pr" value="5" min="1"> &nbsp;Allowed surplus % <input type="number" id="ps" value="10" min="0"> &nbsp;Shortfall tolerance <input type="number" id="pt" value="0" min="0">
-<div class="mu" style="margin-top:6px">Red cell = mismatch (row fails). Amber cell = note only (item name / description) - does not fail the row. PASS if (required, rounded up to a whole unit) - tolerance &lt;= booked &lt;= (required rounded up to the rounding value) x (1 + surplus).</div></div>
+<div class="mu" style="margin-top:6px">Red cell = mismatch (row fails). Amber cell = note only (item name / description) - does not fail the row. Booking PDFs of different layouts are read by their column header names. PASS if (required, rounded up to a whole unit) - tolerance &lt;= booked &lt;= (required rounded up to the rounding value) x (1 + surplus).</div></div>
 <div class="card" id="ko" hidden><div class="chips" id="chips"></div><div class="mu" id="meta"></div>
 <div class="noprint" style="margin:8px 0"><select id="flt"><option value="all">Show all rows</option><option value="fail">Only failures</option></select> <button id="kx">Download Excel</button></div><div class="wrap" id="kt"></div></div></div>
 </main>
@@ -107,7 +107,7 @@ CK=Core.checkBooking(D.bom,D.od,D.bk,P);const p=CK.filter(r=>r.Status=="PASS").l
 const lines=new Set(CK.filter(r=>r.Status=="FAIL").map(r=>r.Style+r.Color+r["Item name"])).size;
 const tot=D.bk.groups.reduce((a,g)=>a+g.rows.reduce((b,r)=>b+r.book,0),0);
 $("ko").hidden=false;$("chips").innerHTML=`<span>Rows checked: <b>${CK.length}</b></span><span class="ok">PASS: ${p}</span><span class="${f?"bad":"ok"}">FAIL: ${f}</span><span class="mu">Booking lines with a failing row: ${lines} / ${D.bk.groups.length}</span><span>Rows with notes: ${CK.filter(r=>r.Issues.includes("Note:")).length}</span>`;
-$("meta").textContent=`PO ${D.bk.head.po} | Book no ${D.bk.head.book} | Printed total ${D.bk.head.total} vs rows ${fmt(tot)} ${String(tot)==D.bk.head.total?"(agree)":"(DIFFER - a row may be missing or misread)"}`;
+$("meta").innerHTML=esc(`PO ${D.bk.head.po} | Book no ${D.bk.head.book} | Printed total ${D.bk.head.total} vs rows ${fmt(tot)} ${Math.abs(tot-+D.bk.head.total)<1e-6?"(agree)":"(DIFFER - a row may be missing or misread)"}`)+`<br>Columns detected from the PDF headers: <b>${esc((D.bk.head.columns||[]).join(" | "))}</b>`+(D.bk.head.hasFg?"":"<br>This booking has no garment-color column: lines are matched to the BOM by style + item color (color shown as BOM garment colors, joined with +).");
 const rows=$("flt").value=="fail"?CK.filter(r=>r.Status=="FAIL"):CK;
 $("kt").innerHTML=tbl(KC,rows,(c,r)=>(r._bad.includes(c)||(c=="Status"&&r.Status=="FAIL")?"mm ":r._note.includes(c)?"nt ":c=="Status"?"ok ":"")+(c=="Issues"||c=="Description"||c=="Item name"?"w ":"")+numc(c))}
 ["pr","ps","pt","flt"].forEach(i=>$(i).onchange=runCheck);
