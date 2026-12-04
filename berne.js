@@ -468,16 +468,26 @@ const SpecParser = (() => {
     return { unit: unit || (/set/i.test(l.product) && /snap set/i.test(l.product) ? 'Set' : 'Pcs'), per: q || null };
   }
   const lineKey = (st, l) => `${st.code}|${l.no}|${l.code}`;
+  const itemName = l => [l.product, l.matdesc].map(str).filter(Boolean).join(' ');
+  // The tech pack has no "sub type" column, so it is read from the words of the product name. First match wins.
+  const SUB_TYPES = [['Thread', /^thread/], ['Poly Bag', /^poly ?bag/], ['Label', /label/], ['Hang Tag', /hang ?tag|feature tag|waist tag/], ['Sticker', /sticker/],
+    ['Tag Fastener', /fastener|tag tack/], ['Hanger', /^hanger/], ['Desiccant', /silica|desiccant/], ['Poly Bag', /poly ?bag/],
+    ['Zipper', /zipper|\bbaz\b|baz-/], ['Velcro', /velcro/], ['Elastic', /elastic/], ['Tape', /tape/], ['Snap', /snap/], ['Button', /button/],
+    ['Rivet', /rivet/], ['Washer', /washer/], ['Buckle', /buckle/], ['Slider', /slider/], ['Collar Stay', /collar stay/],
+    ['Quilting', /box quilt/], ['Insulation', /polyfil|insulation/], ['Stabilizer', /stabilizer|interlining/], ['Rib Knit', /rib knit/],
+    ['Corduroy', /corduroy/], ['Twill', /twill/], ['Taffeta', /taffeta/], ['Duck', /duck/]];
+  const subType = l => (SUB_TYPES.find(([, re]) => re.test(l.product.toLowerCase())) || [''])[0];
 
   function uniqueItems(styles) {
     const map = new Map(), warns = [];
     for (const st of styles) for (const l of st.bom) {
       const key = nk(l.code) || nk(l.product);
       let it = map.get(key);
-      if (!it) map.set(key, it = { key, code: l.code, name: l.product, category: l.category, uses: [], styles: [], supplier: '' });
-      else if (nk(it.name).slice(0, 20) !== nk(l.product).slice(0, 20)) warns.push(`Item code ${l.code} has different names: "${it.name}" and "${l.product}" (${st.code}). They are listed as one item.`);
+      if (!it) map.set(key, it = { key, code: l.code, legacy: l.legacy, name: itemName(l), type: l.category, subType: subType(l), locations: [], uses: [], styles: [], supplier: '' });
+      else if (nk(it.name) !== nk(itemName(l))) warns.push(`Item code ${l.code} has different names: "${it.name}" and "${itemName(l)}" (${st.code}). Listed as one item, booked on separate rows.`);
       it.uses.push({ key: lineKey(st, l), style: st, line: l, kind: lineKind(l) });
       if (!it.styles.includes(st.code)) it.styles.push(st.code);
+      if (l.locations && !it.locations.includes(l.locations)) it.locations.push(l.locations);
       if (!it.supplier && !NOT_SUPPLIER.test(l.supplier.trim())) it.supplier = l.supplier.replace(/\d{4}\s*-\s*\d{4}|\(.*?\)/g, '').trim();
     }
     return { items: [...map.values()], warns: [...new Set(warns)] };
@@ -540,7 +550,8 @@ const SpecParser = (() => {
   const colorFor = (st, line, p) => line.colors.find(c => nk(st.cwCode(c.title)) === p.token && (c.color || c.id));
   const isUsed = (use, matched) => matched.some(p => p.style === use.style && colorFor(use.style, use.line, p));
 
-  // opt: {keys:[item keys], cons:{lineKey:{per,unit,waste}}, supplier:{itemKey:name}, waste, roundPcs, roundLen, mode:'garment'|'item'}
+  // Detail rows: one per PO / colorway / BOM line / garment size. Rounding happens only after combining.
+  // opt: {keys:[item keys], cons:{lineKey:{per,unit,waste}}, supplier:{itemKey:name}, subType:{itemKey:name}, waste}
   function createBooking(styles, pos, opt) {
     const U = uniqueItems(styles), M = matchOrders(styles, pos), warns = [...M.warns], rows = [];
     const chosen = U.items.filter(i => opt.keys.includes(i.key));
@@ -551,9 +562,8 @@ const SpecParser = (() => {
         if (!mine.length) continue;
         const ov = (opt.cons || {})[u.key] || {}, d = defaults(l, ov.unit);
         const per = ov.per !== undefined && ov.per !== '' && ov.per !== null ? +ov.per : d.per;
-        if (!(per > 0)) { warns.push(`${st.code} item ${l.code} "${l.product}" (BOM line ${l.no}): consumption not entered - NOT booked.`); continue; }
+        if (!(per > 0)) { warns.push(`${st.code} item ${l.code} "${itemName(l)}" (BOM line ${l.no}): consumption not entered - NOT booked.`); continue; }
         const waste = ov.waste !== undefined && ov.waste !== '' ? +ov.waste : +opt.waste || 0;
-        const step = (d.unit === 'Mtr' || d.unit === 'Yd' ? +opt.roundLen : +opt.roundPcs) || 1;
         const agg = new Map();
         for (const p of mine) {
           const cw = colorFor(st, l, p);
@@ -563,28 +573,25 @@ const SpecParser = (() => {
             if (len) { itemSize = len.text; lenSort = len.value; } else { itemSize = 'CHECK'; note.push('Length not found in measurement chart'); }
           } else if (u.kind === 'sized' || u.kind === 'cut') {
             itemSize = (l.measure.match(/@\s*(.+)$/) || [])[1] || '';
+            lenSort = inches(itemSize) || 0;
           }
-          if (!p.sz.listed) note.push('Size not in tech pack size list');
+          if (!p.sz.listed) note.push(`${p.sz.label}: size not in tech pack size list`);
           const ref = (cw.color.match(/\(\s*([A-Z0-9]{8,})\s*\)/) || [])[1] || '';
           const color = cw.color.replace(/\(\s*[A-Z0-9]{8,}\s*\)/, '').trim();
           if (!color) note.push('Item color missing in BOM');
-          const gsize = opt.mode === 'item' ? '' : p.sz.label;
-          const k = [p.po, p.token, gsize, itemSize].join('|');
+          const k = [p.po, p.token, p.sz.label, itemSize].join('|');
           let a = agg.get(k);
           if (!a) agg.set(k, a = {
-            'PO No': p.po, 'Style': st.code, 'Style name': st.name, 'Garment color': cw.title, 'Colorway code': p.token,
-            'Item code': l.code, 'Item name': l.product, 'Category': l.category, 'Placement': l.locations, 'BOM line': l.no,
-            'Supplier': (opt.supplier || {})[it.key] ?? it.supplier, 'Supplier ref': ref, 'Item color': color, 'Color ID': cw.id,
-            'Garment size': gsize, 'Item size / length': itemSize, 'GMT qty': 0, 'Consumption': per, 'Wastage %': waste, 'Unit': d.unit,
-            _item: it.key, _use: u.key, _sizes: [], _notes: new Set(), _sort: p.sz.sort, _len: lenSort, _step: step, _lines: []
+            'PO No': p.po, 'Style': st.code, 'Style name': st.name, 'Garment color': cw.title, 'Colorway code': p.token, 'Garment size': p.sz.label,
+            'Item code': l.code, 'Legacy Part #': l.legacy, 'Item name': itemName(l), 'Type': l.category, 'Sub type': (opt.subType || {})[it.key] ?? it.subType,
+            'Location': l.locations, 'BOM line': l.no, 'Supplier': (opt.supplier || {})[it.key] ?? it.supplier, 'Supplier ref': ref, 'Item color': color, 'Color ID': cw.id,
+            'Item size / length': itemSize, 'GMT qty': 0, 'Consumption': per, 'Wastage %': waste, 'Unit': d.unit,
+            _item: it.key, _use: u.key, _notes: new Set(), _sort: p.sz.sort, _len: lenSort, _qty: new Map()
           });
-          a['GMT qty'] += p.qty; if (!a._sizes.includes(p.sz.label)) a._sizes.push(p.sz.label);
-          a._sort = Math.min(a._sort, p.sz.sort); note.forEach(n => a._notes.add(n)); a._lines.push(`${p.po}|${p.row}`);
+          a['GMT qty'] += p.qty; a._qty.set(`${p.po}|${p.row}`, p.qty); note.forEach(n => a._notes.add(n));
         }
         for (const a of agg.values()) {
-          if (opt.mode === 'item') a['Garment size'] = a._sizes.join(', ');
-          const req = a['GMT qty'] * per * (1 + waste / 100);
-          a['Required'] = r4(req); a['Book qty'] = r4(Math.ceil(req / step - 1e-7) * step); a['Remarks'] = [...a._notes].join('; ');
+          a['Required'] = r4(a['GMT qty'] * per * (1 + waste / 100)); a['Remarks'] = [...a._notes].join('; ');
           rows.push(a);
         }
       }
@@ -593,31 +600,61 @@ const SpecParser = (() => {
     const order = new Map(chosen.map((c, i) => [c.key, i]));
     rows.sort((a, b) => order.get(a._item) - order.get(b._item) || a['PO No'].localeCompare(b['PO No']) || a.Style.localeCompare(b.Style) ||
       a['Colorway code'].localeCompare(b['Colorway code']) || a['BOM line'] - b['BOM line'] || a._sort - b._sort || a._len - b._len);
-    return { rows, warns: [...new Set(warns)], summary: summarize(rows), matched: M.matched };
-  }
-
-  // the same item (code + color + length + unit + supplier) combined across styles and POs
-  function summarize(rows) {
-    const m = new Map();
-    for (const r of rows) {
-      const k = [r._item, nk(r['Item color']), r['Color ID'], r['Item size / length'], r.Unit, r.Supplier].join('|');
-      let a = m.get(k);
-      if (!a) m.set(k, a = { 'Item code': r['Item code'], 'Item name': r['Item name'], 'Supplier': r.Supplier, 'Item color': r['Item color'], 'Color ID': r['Color ID'], 'Item size / length': r['Item size / length'], 'Styles': new Set(), 'PO No': new Set(), 'Required': 0, 'Book qty': 0, 'Unit': r.Unit, _item: r._item, _len: r._len });
-      a.Styles.add(r.Style); a['PO No'].add(r['PO No']); a.Required = r4(a.Required + r.Required); a['Book qty'] = r4(a['Book qty'] + r['Book qty']);
-    }
-    const items = [...new Set(rows.map(r => r._item))];
-    return [...m.values()].map(a => ({ ...a, Styles: [...a.Styles].join(', '), 'PO No': [...a['PO No']].join(', ') }))
-      .sort((a, b) => items.indexOf(a._item) - items.indexOf(b._item) || String(a['Item color']).localeCompare(String(b['Item color'])) || a._len - b._len);
+    return { rows, warns: [...new Set(warns)], matched: M.matched };
   }
 
   // garments covered, each PO line counted once
-  function garmentQty(rows, matched) {
-    const keys = new Set(rows.flatMap(r => r._lines));
-    return matched.filter(p => keys.has(`${p.po}|${p.row}`)).reduce((a, p) => a + p.qty, 0);
+  function garmentQty(rows) {
+    const m = new Map();
+    for (const r of rows) for (const [k, q] of r._qty) m.set(k, q);
+    return [...m.values()].reduce((a, b) => a + b, 0);
   }
 
-  const COLS = ['PO No', 'Style', 'Style name', 'Garment color', 'Colorway code', 'Item code', 'Item name', 'Category', 'Placement', 'BOM line', 'Supplier', 'Supplier ref', 'Item color', 'Color ID', 'Garment size', 'Item size / length', 'GMT qty', 'Consumption', 'Wastage %', 'Required', 'Book qty', 'Unit', 'Remarks'];
-  const SUM_COLS = ['Item code', 'Item name', 'Supplier', 'Item color', 'Color ID', 'Item size / length', 'Styles', 'PO No', 'Required', 'Book qty', 'Unit'];
+  /* Booking rows: the same item with the same item color and item size / length is booked together,
+     across garment sizes, colorways, styles and POs. Required = sum of (garment qty x consumption).
+     opt: {roundPcs, roundLen, split:{itemKey:true -> keep style / colorway / garment size separate}} */
+  function combine(rows, opt) {
+    const m = new Map(), uniq = a => [...new Set(a)];
+    for (const r of rows) {
+      const split = (opt.split || {})[r._item];
+      const k = [r._item, nk(r['Item name']), nk(r['Item color']), r['Color ID'], r['Item size / length'], r.Unit, nk(r.Supplier),
+        ...(split ? [r['Colorway code'], r['Garment size']] : [])].join('|');
+      if (!m.has(k)) m.set(k, []);
+      m.get(k).push(r);
+    }
+    const items = uniq(rows.map(r => r._item));
+    return [...m.values()].map(g => {
+      const f = g[0], all = c => uniq(g.map(r => r[c]).filter(v => v !== ''));
+      const per = new Map();                        // consumption per garment of each style: sum over its BOM lines
+      for (const r of g) { if (!per.has(r.Style)) per.set(r.Style, new Map()); per.get(r.Style).set(r._use, r.Consumption); }
+      const each = [...per].map(([s, u]) => [s, Math.round([...u.values()].reduce((a, b) => a + b, 0) * 1e6) / 1e6]);
+      const step = (f.Unit === 'Mtr' || f.Unit === 'Yd' ? +opt.roundLen : +opt.roundPcs) || 1;
+      const req = r4(g.reduce((a, r) => a + r.Required, 0));
+      return {
+        'Item code': f['Item code'], 'Legacy Part #': f['Legacy Part #'], 'Item name': f['Item name'], 'Type': f.Type, 'Sub type': f['Sub type'],
+        'Location': all('Location').join(' | '), 'Supplier': f.Supplier, 'Supplier ref': all('Supplier ref').join(' / '), 'Item color': f['Item color'], 'Color ID': f['Color ID'],
+        'Item size / length': f['Item size / length'], 'GMT qty': garmentQty(g),
+        'Consumption / GMT': uniq(each.map(e => e[1])).length === 1 ? each[0][1] : each.map(e => `${e[0]}: ${e[1]}`).join('; '),
+        'Required': req, 'Book qty': r4(Math.ceil(req / step - 1e-7) * step), 'Unit': f.Unit,
+        'Styles': all('Style').join(', '), 'Garment colors': all('Garment color').join(', '),
+        'Garment sizes': uniq([...g].sort((a, b) => a._sort - b._sort).map(r => r['Garment size'])).join(', '),
+        'PO No': all('PO No').join(', '), 'Remarks': uniq([...g.flatMap(r => [...r._notes]), ...(all('Supplier ref').length > 1 ? ['Different supplier refs combined'] : [])]).join('; '),
+        _item: f._item, _len: f._len
+      };
+    }).sort((a, b) => items.indexOf(a._item) - items.indexOf(b._item) || a['Item color'].localeCompare(b['Item color']) || a._len - b._len ||
+      a.Styles.localeCompare(b.Styles) || a['Garment colors'].localeCompare(b['Garment colors']));
+  }
+
+  /* filters work on the detail rows, so quantities of combined rows are recalculated for what is shown */
+  const FILTERS = ['PO No', 'Style', 'Garment color', 'Garment size', 'Type', 'Sub type', 'Item code', 'Location', 'Item color', 'Item size / length', 'Supplier'];
+  function filterRows(rows, f, q) {
+    const text = str(q).toLowerCase();
+    return rows.filter(r => Object.entries(f || {}).every(([k, v]) => !v || String(r[k]) === v) &&
+      (!text || DETAIL_COLS.map(c => r[c]).join(' ').toLowerCase().includes(text)));
+  }
+
+  const COLS = ['Item code', 'Legacy Part #', 'Item name', 'Type', 'Sub type', 'Location', 'Supplier', 'Supplier ref', 'Item color', 'Color ID', 'Item size / length', 'GMT qty', 'Consumption / GMT', 'Required', 'Book qty', 'Unit', 'Styles', 'Garment colors', 'Garment sizes', 'PO No', 'Remarks'];
+  const DETAIL_COLS = ['PO No', 'Style', 'Style name', 'Garment color', 'Colorway code', 'Garment size', 'Item code', 'Legacy Part #', 'Item name', 'Type', 'Sub type', 'Location', 'BOM line', 'Supplier', 'Supplier ref', 'Item color', 'Color ID', 'Item size / length', 'GMT qty', 'Consumption', 'Wastage %', 'Required', 'Unit', 'Remarks'];
 
   /* ----- Excel export (self-contained .xlsx writer, no external library) ----- */
   const xesc = s => String(s).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -648,48 +685,43 @@ const SpecParser = (() => {
       return c.v === '' || c.v == null ? `<c r="${ref}" s="${s}"/>` : `<c r="${ref}" s="${s}" t="inlineStr"><is><t xml:space="preserve">${xesc(c.v)}</t></is></c>`;
     }).join('') + '</row>').join('');
     const pane = sh.freeze ? `<pane ySplit="${sh.freeze}" topLeftCell="A${sh.freeze + 1}" activePane="bottomLeft" state="frozen"/>` : '';
-    return `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0">${pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight="13"/><cols>${sh.widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols><sheetData>${data}</sheetData><pageMargins left="0.25" right="0.25" top="0.4" bottom="0.4" header="0.2" footer="0.2"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/></worksheet>`;
+    return `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0">${pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight="13"/><cols>${sh.widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols><sheetData>${data}</sheetData>${sh.filter ? `<autoFilter ref="A${sh.filter}:${colName(sh.widths.length - 1)}${sh.rows.length}"/>` : ''}<pageMargins left="0.25" right="0.25" top="0.4" bottom="0.4" header="0.2" footer="0.2"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/></worksheet>`;
   }
   function writeXlsx(sheets) {
     const X = '<?xml version="1.0" encoding="UTF-8"?>', R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships', CT = 'application/vnd.openxmlformats-officedocument.spreadsheetml.';
     return zip([
       ['[Content_Types].xml', `${X}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${CT}sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="${CT}styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${CT}worksheet+xml"/>`).join('')}</Types>`],
       ['_rels/.rels', `${X}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
-      ['xl/workbook.xml', `${X}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${R}"><sheets>${sheets.map((s, i) => `<sheet name="${xesc(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>`],
+      ['xl/workbook.xml', `${X}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${R}"><sheets>${sheets.map((s, i) => `<sheet name="${xesc(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets><definedNames>${sheets.map((s, i) => s.filter ? `<definedName name="_xlnm._FilterDatabase" localSheetId="${i}" hidden="1">'${xesc(s.name)}'!$A$${s.filter}:$${colName(s.widths.length - 1)}$${s.rows.length}</definedName>` : '').join('')}</definedNames></workbook>`],
       ['xl/_rels/workbook.xml.rels', `${X}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${R}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length + 1}" Type="${R}/styles" Target="styles.xml"/></Relationships>`],
       ['xl/styles.xml', STYLES],
       ...sheets.map((s, i) => [`xl/worksheets/sheet${i + 1}.xml`, sheetXml(s)])
     ]);
   }
 
-  function bookingSheets(result, styles, pos, date) {
+  // rows = detail rows to export (already filtered)
+  function bookingSheets(rows, styles, pos, warns, opt, date, filterText) {
     const head = cols => cols.map(v => ({ v, s: 1 }));
-    const width = c => ({ 'Item name': 34, 'Placement': 28, 'Style name': 22, 'Remarks': 28, 'Garment size': 14, 'Item color': 16, 'Item size / length': 14, 'Supplier': 16, 'Supplier ref': 15, 'Garment color': 14, 'Styles': 16, 'PO No': 10 }[c] || 10);
-    const title = t => [[{ v: t, s: 5 }], [{ v: `Buyer: Berne   |   PO: ${pos.map(p => p.po).join(', ')}   |   Vendor: ${[...new Set(pos.map(p => p.vendor).filter(Boolean))].join(', ')}   |   Latest ship date: ${[...new Set(pos.map(p => p.shipDate).filter(Boolean))].join(', ')}   |   Created: ${date}`, s: 0 }], []];
-    // detail: subtotal after each item + PO + style + colorway + BOM line
-    const detail = [...title('MATERIAL BOOKING - size and color wise'), head(COLS)];
-    let group = null, g = [];
-    const key = r => [r._item, r['PO No'], r._use, r['Colorway code']].join('|');
-    const flush = () => { if (!g.length) return; detail.push(COLS.map(c => ({ v: c === 'Item name' ? 'Sub total' : ['GMT qty', 'Required', 'Book qty'].includes(c) ? r4(g.reduce((a, r) => a + r[c], 0)) : c === 'Unit' ? g[0].Unit : '', s: 4 }))); g = []; };
-    for (const r of result.rows) { if (key(r) !== group) { flush(); group = key(r); } g.push(r); detail.push(COLS.map(c => ({ v: c === 'Color ID' && /^\d+$/.test(r[c]) ? +r[c] : r[c], s: r.Remarks ? 3 : 2 }))); }
-    flush();
-    const summary = [...title('ITEM SUMMARY - same item combined across styles and POs'), head(SUM_COLS)];
-    let last = null, s = [];
-    const total = () => { if (!s.length) return; summary.push(SUM_COLS.map(c => ({ v: c === 'Item name' ? 'Item total' : c === 'Required' || c === 'Book qty' ? r4(s.reduce((a, r) => a + r[c], 0)) : c === 'Unit' ? [...new Set(s.map(r => r.Unit))].length === 1 ? s[0].Unit : 'MIXED' : '', s: 4 }))); s = []; };
-    for (const r of result.summary) { if (r._item !== last) { total(); last = r._item; } s.push(r); summary.push(SUM_COLS.map(c => ({ v: r[c] }))); }
-    total();
-    const cc = ['Item code', 'Item name', 'Style', 'BOM line', 'Placement', 'Consumption', 'Unit', 'Wastage %'];
-    const seen = new Set(), cons = [head(cc)];
-    for (const r of result.rows) if (!seen.has(r._use)) { seen.add(r._use); cons.push(cc.map(c => ({ v: r[c] }))); }
-    const notes = [head(['Check before sending']), ...(result.warns.length ? result.warns : ['No warnings.']).map(w => [{ v: w }]), [], head(['Tech packs used']), ...styles.map(st => [{ v: `${st.code} ${st.name} - spec issued ${st.issued} - ${st.file}` }])];
+    const W = { 'Item name': 40, 'Location': 36, 'Style name': 22, 'Remarks': 28, 'Garment sizes': 40, 'Garment size': 13, 'Item color': 16, 'Item size / length': 14, 'Supplier': 16, 'Supplier ref': 15, 'Garment color': 14, 'Garment colors': 18, 'Styles': 14, 'Type': 14, 'Sub type': 12, 'Consumption / GMT': 18, 'PO No': 10 };
+    const width = c => W[c] || 10;
+    const title = t => [[{ v: t, s: 5 }], [{ v: `Buyer: Berne   |   PO: ${pos.map(p => p.po).join(', ')}   |   Vendor: ${[...new Set(pos.map(p => p.vendor).filter(Boolean))].join(', ')}   |   Latest ship date: ${[...new Set(pos.map(p => p.shipDate).filter(Boolean))].join(', ')}   |   Created: ${date}`, s: 0 }], [{ v: filterText ? `Filtered: ${filterText}` : '', s: 0 }]];
+    const body = (list, cols) => list.map(r => cols.map(c => ({ v: r[c], s: r.Remarks ? 3 : 2 })));
+    const booked = combine(rows, opt);
+    const table = (name, heading, cols, list) => ({ name, rows: [...title(heading), head(cols), ...body(list, cols)], widths: cols.map(width), freeze: 4, filter: 4 });
+    const tc = ['Item code', 'Legacy Part #', 'Item name', 'Type', 'Sub type', 'Book qty', 'Unit'], totals = new Map();
+    for (const r of booked) { const k = `${r._item}|${r['Item name']}|${r.Unit}`; if (!totals.has(k)) totals.set(k, { ...r, 'Book qty': 0 }); totals.get(k)['Book qty'] = r4(totals.get(k)['Book qty'] + r['Book qty']); }
+    const cc = ['Item code', 'Legacy Part #', 'Item name', 'Style', 'BOM line', 'Location', 'Consumption', 'Unit', 'Wastage %'];
+    const used = [...new Map(rows.map(r => [r._use, r])).values()];
+    const notes = [head(['Check before sending']), ...(warns.length ? warns : ['No warnings.']).map(w => [{ v: w }]), [], head(['Tech packs used']), ...styles.map(st => [{ v: `${st.code} ${st.name} - spec issued ${st.issued} - ${st.file}` }])];
     return [
-      { name: 'Booking', rows: detail, widths: COLS.map(width), freeze: 4 },
-      { name: 'Item Summary', rows: summary, widths: SUM_COLS.map(width), freeze: 4 },
-      { name: 'Consumption', rows: cons, widths: [10, 40, 10, 9, 40, 12, 8, 10], freeze: 1 },
+      table('Booking', 'MATERIAL BOOKING', COLS, booked),
+      table('Item Total', 'TOTAL BOOKING QUANTITY BY ITEM', tc, [...totals.values()].map(r => ({ ...r, Remarks: '' }))),
+      table('Breakdown', 'BREAKDOWN - style, garment color and garment size wise (not rounded)', DETAIL_COLS, rows),
+      { name: 'Consumption', rows: [head(cc), ...body(used.map(r => ({ ...r, Remarks: '' })), cc)], widths: cc.map(width), freeze: 1, filter: 1 },
       { name: 'Notes', rows: notes, widths: [120], freeze: 0 }
     ];
   }
 
-  const api = { parse: SpecParser.parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, summarize, garmentQty, defaults, chartLength, bookingSheets, writeXlsx, COLS, SUM_COLS };
+  const api = { parse: SpecParser.parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, combine, filterRows, itemName, subType, garmentQty, defaults, chartLength, bookingSheets, writeXlsx, COLS, DETAIL_COLS, FILTERS };
   if (typeof module !== 'undefined') module.exports = api; else root.Berne = api;
 })(typeof self !== 'undefined' ? self : this);
