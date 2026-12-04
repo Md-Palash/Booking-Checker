@@ -1,0 +1,695 @@
+/* Berne booking core: tech pack (PDF) and PO (Excel) reading by header words, booking creation, Excel export. Works in browser and Node. */
+(function (root) {
+/* ---------- Berne spec parser: works on positioned text items {x,y,w,s} per page ---------- */
+const SpecParser = (() => {
+  const clean = s => s.replace(/[-]/g, '✓').replace(/\s+/g, ' ').trim();
+
+  // join text fragments of one cell into a string (handles ligature splits such as "Speci"+"fi"+"cation")
+  function cellText(items) {
+    if (!items.length) return '';
+    const sorted = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
+    const lines = [];
+    for (const it of sorted) {
+      const l = lines.find(l => Math.abs(l.y - it.y) <= 3);
+      if (l) l.items.push(it); else lines.push({ y: it.y, items: [it] });
+    }
+    return clean(lines.map(l => {
+      l.items.sort((a, b) => a.x - b.x);
+      let out = '', end = null;
+      for (const it of l.items) {
+        out += (end !== null && it.x - end > 1.2 ? ' ' : '') + it.s;
+        end = it.x + it.w;
+      }
+      return out;
+    }).join(' '));
+  }
+  const find = (items, re) => items.filter(i => re.test(i.s.trim()));
+  const footer = items => items.find(i => /^Displaying\b/.test(i.s));
+  const totalOf = items => { const f = footer(items); const m = f && f.s.match(/of (\d+) results/); return m ? +m[1] : null; };
+
+  /* ----- style properties and colorways ----- */
+  function parseProps(pages, style) {
+    for (const p of pages) {
+      const label = re => p.items.find(i => re.test(i.s.trim()));
+      const code = label(/^Style Code$/);
+      if (code) {
+        const valueFor = (re, multi) => {
+          const l = label(re); if (!l) return '';
+          const stop = p.items.filter(i => i.x >= l.x - 3 && i.x <= l.x + 3 && i.y > l.y + 5).sort((a, b) => a.y - b.y)[0];
+          const y1 = stop ? stop.y - 5 : l.y + (multi ? 60 : 10);
+          const nextCol = p.items.filter(i => i.x > l.x + 150 && Math.abs(i.y - l.y) < 8).map(i => i.x);
+          const right = l.x < 300 ? 415 : 800;
+          return cellText(p.items.filter(i => i.x > l.x + 80 && i.x < right && i.y > l.y - 5 && i.y < y1));
+        };
+        style.code = valueFor(/^Style Code$/) || style.code;
+        style.name = valueFor(/^Style Detail Name$/, true) || style.name;
+        style.season = valueFor(/^Initial Year\/Season$/);
+        style.sizeRange = valueFor(/^Size Range$/, true);
+        style.sizesText = valueFor(/^Sizes$/, true);
+        break;
+      }
+    }
+  }
+
+  /* ----- BOM ----- */
+  function bomColumns(p) {
+    const head = p.items.filter(i => i.y > 80 && i.y < 150);
+    const product = head.find(i => i.s.trim() === 'Product');
+    if (!product) return null;
+    const hasLeft = head.some(i => i.s.trim() === 'Legacy');
+    const hasRight = head.some(i => /^Development$/.test(i.s.trim()));
+    if (!hasLeft && !hasRight) return null;
+    const at = re => head.filter(i => re.test(i.s.trim())).sort((a, b) => a.x - b.x)[0];
+    const cols = [{ key: 'product', x: product.x }];
+    const add = (key, it) => { if (it) cols.push({ key, x: it.x }); };
+    if (hasLeft) {
+      add('code', head.filter(i => i.s.trim() === 'Material').sort((a, b) => a.x - b.x)[0]);
+      add('legacy', at(/^Legacy$/));
+      const mats = head.filter(i => i.s.trim() === 'Material').sort((a, b) => a.x - b.x);
+      add('matdesc', at(/^Material Description$/) || mats[1]);
+      add('placement', at(/^Placement$/));
+      add('locations', at(/^Locations$/));
+      add('comments', at(/^Tracking$/));
+      add('uom', at(/^UOM$/));
+    }
+    const colorways = [];
+    if (hasRight) {
+      add('commonQty', at(/^Common$/));
+      add('measure', at(/^Measurement$/));
+      add('devType', at(/^Development$/));
+      add('supplier', at(/^Supplier$/));
+      const sup = at(/^Supplier$/);
+      const tops = head.filter(i => /^Color( Speci.*)?$/.test(i.s.trim()) && (!sup || i.x > sup.x + 20)).sort((a, b) => a.x - b.x);
+      const nameY = tops.length ? Math.min(...tops.map(i => i.y)) : 0;
+      const row = tops.filter(i => i.y - nameY < 5);
+      for (let k = 0; k + 1 < row.length; k += 2) {
+        const nameX = row[k].x, specX = row[k + 1].x, end = row[k + 2] ? row[k + 2].x - 8 : p.w;
+        const title = cellText(head.filter(i => i.y < nameY - 8 && i.x >= nameX - 8 && i.x < end));
+        const n = k / 2;
+        cols.push({ key: 'c' + n + 'name', x: nameX }, { key: 'c' + n + 'id', x: specX });
+        colorways.push({ n, title });
+      }
+    }
+    cols.sort((a, b) => a.x - b.x);
+    const headBottom = Math.max(...head.filter(i => /^(Product|ID|Component ID|Code|Comments|Type|Part #)$/.test(i.s.trim())).map(i => i.y));
+    return { cols, colorways, headBottom, productX: product.x, hasLeft, hasRight };
+  }
+
+  function bomRows(p, C) {
+    const f = footer(p.items);
+    const bottom = f ? f.y - 5 : p.h - 20;
+    const colOf = x => { let k = null; for (const c of C.cols) if (x >= c.x - 5) k = c.key; return k; };
+    const body = p.items.filter(i => i.y > C.headBottom + 6 && i.y < bottom);
+    const cats = body.filter(i => i.x < C.productX - 40 && /\(\d+\)\s*$/.test(i.s));
+    const prod = body.filter(i => colOf(i.x) === 'product').sort((a, b) => a.y - b.y);
+    const starts = [];
+    let last = -99;
+    for (const i of prod) { if (i.y - last > 13) starts.push(i.y); last = Math.max(last, i.y); }
+    return starts.map((y, n) => {
+      const y1 = n + 1 < starts.length ? starts[n + 1] - 6 : bottom;
+      const cells = {};
+      for (const i of body) {
+        if (i.y < y - 6 || i.y >= y1 || cats.includes(i)) continue;
+        const k = colOf(i.x); if (k) (cells[k] = cells[k] || []).push(i);
+      }
+      const row = {};
+      for (const k in cells) row[k] = cellText(cells[k]);
+      const cat = cats.filter(c => c.y < y).sort((a, b) => b.y - a.y)[0];
+      row.category = cat ? cat.s.replace(/\s*\(\d+\)\s*$/, '') : null;
+      row.trailingCat = cats.length ? cats.sort((a, b) => b.y - a.y)[0].s.replace(/\s*\(\d+\)\s*$/, '') : null;
+      return row;
+    });
+  }
+
+  function parseBom(pages, style, warn) {
+    const left = [], right = [];
+    let total = null, carryL = '';
+    for (const p of pages) {
+      const C = bomColumns(p); if (!C) continue;
+      total = totalOf(p.items) || total;
+      const rows = bomRows(p, C);
+      if (C.hasLeft) {
+        for (const r of rows) { if (r.category) carryL = r.category; r.category = carryL; r.page = p.n; left.push(r); }
+        if (rows.length && rows[0].trailingCat) carryL = rows[0].trailingCat;
+      }
+      if (C.hasRight) {
+        for (const r of rows) {
+          r.colors = C.colorways.map(cw => ({ title: cw.title, color: r['c' + cw.n + 'name'] || '', id: r['c' + cw.n + 'id'] || '' }));
+          r.rpage = p.n; right.push(r);
+        }
+      }
+    }
+    if (!left.length) { warn('No BOM placement table found.'); return { lines: [], total }; }
+    if (left.length !== right.length) warn(`BOM columns do not pair up (${left.length} item rows, ${right.length} color rows). Check this file by hand.`);
+    const norm = s => (s || '').replace(/\W/g, '').toLowerCase().slice(0, 14);
+    const lines = left.map((l, i) => {
+      const r = right[i] || { colors: [] };
+      const mismatch = right[i] && norm(l.product) !== norm(r.product);
+      if (mismatch) warn(`BOM line ${i + 1}: item names differ between page ${l.page} and ${r.rpage}.`);
+      return {
+        no: i + 1, category: l.category, code: l.code || '', legacy: l.legacy || '', product: l.product || '',
+        matdesc: l.matdesc || '', placement: l.placement || '', locations: l.locations || '', comments: l.comments || '',
+        uom: l.uom || '', commonQty: r.commonQty || '', measure: r.measure || '', devType: r.devType || '',
+        supplier: r.supplier || '', colors: r.colors, page: r.rpage && r.rpage !== l.page ? `${l.page}, ${r.rpage}` : `${l.page}`,
+        mismatch
+      };
+    });
+    if (total && lines.length !== total) warn(`BOM says ${total} lines but ${lines.length} were read.`);
+    return { lines, total };
+  }
+
+  /* ----- measurement chart ----- */
+  function readValue(tokens) {
+    if (!tokens.length) return null;
+    const t = [...tokens].sort((a, b) => a.x - b.x);
+    const neg = t.some(i => i.s.trim() === '-');
+    const slash = t.find(i => /[⁄\/]/.test(i.s));
+    const digits = t.filter(i => /^[\d.]+$/.test(i.s.trim()));
+    let whole = '', num = '', den = '';
+    if (slash) {
+      const before = digits.filter(i => i.x < slash.x);
+      const nIt = before.filter(i => i.y < slash.y - 1).pop() || before[before.length - 1];
+      const dIt = digits.filter(i => i.x > slash.x)[0];
+      num = nIt ? nIt.s.trim() : ''; den = dIt ? dIt.s.trim() : '';
+      whole = before.filter(i => i !== nIt).map(i => i.s.trim()).join('');
+    } else whole = digits.map(i => i.s.trim()).join('');
+    if (!slash && !whole) return null;
+    const text = (neg ? '-' : '') + [whole, slash ? `${num}/${den}` : ''].filter(Boolean).join(' ');
+    const bad = !!slash && !(['2', '4', '8', '16', '32'].includes(den) && +num < +den);
+    const value = bad ? null : (neg ? -1 : 1) * ((+whole || 0) + (slash ? +num / +den : 0));
+    return { text, value, bad };
+  }
+
+  function parseMeasurements(pages, warn) {
+    const poms = [], sections = []; let sizes = [], total = null, groupName = '', status = '';
+    for (const p of pages) {
+      const hc = p.items.find(i => i.s.trim() === 'POM Code' && p.items.some(j => j.s.trim() === 'Comment' && Math.abs(j.y - i.y) < 4));
+      if (!hc) continue;
+      total = totalOf(p.items) || total;
+      const st = p.items.find(i => /(Approved|Draft)[-\w]* \d+\/\d+\/\d+/.test(i.s));
+      if (st) status = st.s;
+      const head = p.items.filter(i => i.y >= hc.y - 6 && i.y <= hc.y + 15);
+      const h = re => head.find(i => re.test(i.s.trim()));
+      const pomH = head.filter(i => i.s.trim() === 'POM' && i.x > hc.x + 20)[0];
+      const com = h(/^Comment$/), crit = h(/^Critical$/), insp = h(/^Inspection$/);
+      const tols = head.filter(i => i.s.trim() === 'Tol').sort((a, b) => a.x - b.x);
+      const grp = h(/^(Leng|Inse)/);
+      const sizeH = head.filter(i => Math.abs(i.y - hc.y) < 4 && i.x > (grp ? grp.x + 8 : insp.x + 30)).sort((a, b) => a.x - b.x);
+      if (!sizeH.length || tols.length < 2) { warn(`Page ${p.n}: measurement header not recognised.`); continue; }
+      if (grp) groupName = /^Inse/.test(grp.s) ? 'Inseam' : 'Length';
+      const centers = sizeH.map(i => i.x + i.w / 2);
+      const gap = centers.length > 1 ? centers[1] - centers[0] : 28;
+      const names = sizeH.map(i => i.s.trim());
+      names.forEach(n => { if (!sizes.includes(n)) sizes.push(n); });
+      const f = footer(p.items.filter(i => i.y > hc.y));
+      const bottom = f ? f.y - 4 : p.h - 20;
+      const codes = p.items.filter(i => i.x < pomH.x - 5 && i.x < hc.x + 25 && i.y > hc.y + 14 && i.y < bottom && /^[A-Z]{1,3}\d{2,4}[A-Z]?$/.test(i.s.trim())).sort((a, b) => a.y - b.y);
+      const heads = p.items.filter(i => i.x < hc.x + 15 && i.y > hc.y + 14 && i.y < bottom && !codes.includes(i)).sort((a, b) => a.y - b.y);
+      heads.forEach(h2 => sections.push(h2));
+      const stops = [...codes, ...heads].map(i => i.y).sort((a, b) => a - b);
+      let section = poms.length ? poms[poms.length - 1].nextSection : '';
+      const marks = [...codes, ...heads].sort((a, b) => a.y - b.y);
+      for (const mk of marks) if (!codes.includes(mk)) { section = clean(mk.s); if (poms.length) poms[poms.length - 1].nextSection = section; } else mk.section = section;
+      codes.forEach(c => {
+        const nextY = stops.find(y => y > c.y + 2);
+        const y0 = c.y - 8, y1 = nextY ? nextY - 8 : bottom;
+        const row = p.items.filter(i => i.y >= y0 && i.y < y1);
+        const between = (a, b) => row.filter(i => i.x >= a - 3 && i.x < b - 3);
+        const tolMinus = readValue(between(tols[0].x, tols[1].x));
+        const tolPlus = readValue(between(tols[1].x, insp.x));
+        const valuesStart = centers[0] - gap / 2;
+        const labels = grp ? row.filter(i => i.x >= grp.x - 4 && i.x + i.w / 2 < valuesStart && /^(R|T|S|P|\d{2})$/.test(i.s.trim())).sort((a, b) => a.y - b.y) : [];
+        const subs = labels.length ? labels.map(l => ({ label: l.s.trim(), y: l.y, cells: {} })) : [{ label: '', y: null, cells: {} }];
+        for (const i of row) {
+          const cx = i.x + i.w / 2;
+          if (cx < valuesStart || labels.includes(i)) continue;
+          let k = 0; centers.forEach((c2, j) => { if (Math.abs(cx - c2) < Math.abs(cx - centers[k])) k = j; });
+          if (Math.abs(cx - centers[k]) > gap / 2 + 1) continue;
+          let s = subs[0];
+          for (const q of subs) if (q.y !== null && Math.abs(i.y - q.y - 3) < Math.abs(i.y - s.y - 3)) s = q;
+          (s.cells[names[k]] = s.cells[names[k]] || []).push(i);
+        }
+        const rec = {
+          code: c.s.trim(), name: cellText(between(pomH.x, com.x)), comment: cellText(between(com.x, crit.x)),
+          critical: between(crit.x, tols[0].x).length ? 'Yes' : '', section: c.section || '', nextSection: section,
+          tolMinus: tolMinus ? tolMinus.text : '', tolPlus: tolPlus ? tolPlus.text : '', page: p.n,
+          rows: subs.map(s => ({ group: s.label, values: Object.fromEntries(Object.entries(s.cells).map(([k, v]) => [k, readValue(v)])) }))
+        };
+        for (const r of rec.rows) {
+          const missing = names.filter(z => !r.values[z]);
+          if (missing.length) warn(`POM ${rec.code}${r.group ? ' (' + r.group + ')' : ''}: no value read for ${missing.join(', ')}.`);
+          for (const [z, v] of Object.entries(r.values)) if (v && v.bad) warn(`POM ${rec.code}, size ${z}: value "${v.text}" looks cut off in the PDF (page ${p.n}).`);
+        }
+        poms.push(rec);
+      });
+    }
+    if (!poms.length) warn('No measurement chart found.');
+    else if (total && poms.length + sections.length !== total) warn(`Measurement chart lists ${total} rows but ${poms.length} POMs and ${sections.length} headings were read.`);
+    return { poms, headings: sections.length, sizes, total, groupName, status };
+  }
+
+  /* ----- sizes ----- */
+  function validSizes(style, meas) {
+    const out = [];
+    const re = /(\d+)(?:-(\d+))?\s*[Xx]\s*(\d+)/g; let m;
+    while ((m = re.exec(style.sizesText || ''))) for (let w = +m[1]; w <= +(m[2] || m[1]); w += 2) out.push({ size: String(w), group: m[3] });
+    if (out.length) return { list: out, type: 'waist', source: 'Style size list' };
+    const groups = [...new Set(meas.poms.flatMap(p => p.rows.map(r => r.group)).filter(Boolean))];
+    for (const g of (groups.length ? groups : [''])) for (const s of meas.sizes) out.push({ size: s, group: g });
+    return { list: out, type: /^\d+$/.test(meas.sizes[0] || '') ? 'waist' : 'alpha', source: 'Measurement chart' };
+  }
+  const gName = g => g === 'R' ? 'Regular' : g === 'T' ? 'Tall' : g;
+  function describeSizes(list, V, order) {
+    const groups = [...new Set(list.map(s => s.group))];
+    return groups.map(g => {
+      const idx = list.filter(s => s.group === g).map(s => order.indexOf(s.size)).sort((a, b) => a - b);
+      const runs = [];
+      for (const i of idx) { const r = runs[runs.length - 1]; if (r && i === r[1] + 1) r[1] = i; else runs.push([i, i]); }
+      const t = runs.map(([a, b]) => a === b ? order[a] : `${order[a]}-${order[b]}`).join(', ');
+      if (V.type === 'waist') return g ? `W ${t} x L ${g}` : `W ${t}`;
+      return g ? `${gName(g)}: ${t}` : t;
+    }).join('; ');
+  }
+
+  // For "See Chart" lines, split into one entry per distinct length
+  function sizeSplit(line, style) {
+    const V = style.valid, order = style.meas.sizes;
+    const all = describeSizes(V.list, V, order);
+    if (!/see chart/i.test(line.measure)) {
+      const m = line.measure.match(/@\s*(.+)$/);
+      return [{ sizes: all, length: m ? m[1] : '', note: '' }];
+    }
+    const key = (line.locations.match(/[A-Za-z]+/) || [''])[0].toLowerCase();
+    const zips = style.meas.poms.filter(p => /zipper.*length|length.*zipper/i.test(p.name));
+    let cands = zips.filter(p => (p.name + ' ' + p.comment).toLowerCase().includes(key));
+    if (!cands.length && key === 'fly') cands = zips.filter(p => /front zipper/i.test(p.name));
+    if (!cands.length) return [{ sizes: all, length: 'See Chart', note: 'No matching zipper length POM found. Fill by hand.' }];
+    const byInseam = new Map();
+    for (const p of cands) { const m = p.comment.match(/(\d{2})\s*["”]?\s*inseam/i); if (m) byInseam.set(m[1], p); }
+    if (!byInseam.size && cands.length > 1) return [{ sizes: all, length: 'See Chart', note: `Several POMs match (${cands.map(c => c.code).join(', ')}). Fill by hand.` }];
+    const buckets = new Map();
+    for (const s of V.list) {
+      const p = byInseam.size ? byInseam.get(s.group) : cands[0];
+      let v = null;
+      if (p) { const r = p.rows.find(r => r.group === s.group) || (p.rows.length === 1 ? p.rows[0] : null); v = r && r.values[s.size]; }
+      const k = v && !v.bad ? v.text : 'MISSING';
+      if (!buckets.has(k)) buckets.set(k, { list: [], poms: new Set(), value: v ? v.value : 999 });
+      buckets.get(k).list.push(s); if (p) buckets.get(k).poms.add(p.code);
+    }
+    return [...buckets].sort((a, b) => a[1].value - b[1].value).map(([len, b]) => ({
+      sizes: describeSizes(b.list, V, order), length: len === 'MISSING' ? 'See Chart' : `${len} In.`,
+      note: len === 'MISSING' ? 'Length missing in measurement chart.' : `Length from POM ${[...b.poms].join(', ')}`
+    }));
+  }
+
+  function parse(pages, fileName) {
+    const warnings = []; const warn = m => { if (!warnings.includes(m)) warnings.push(m); };
+    const style = { code: '', name: '', season: '', sizeRange: '', sizesText: '', file: fileName, warnings };
+    const title = pages.flatMap(p => p.items.filter(i => i.y < 60)).map(i => i.s.match(/^([A-Z]{1,4}\d{2,5}[A-Z]?)\s*-\s*(.+)$/)).find(Boolean);
+    if (title) { style.code = title[1]; style.name = title[2]; }
+    parseProps(pages, style);
+    if (!style.code) throw new Error('This does not look like a Berne Production Spec (no style code found). Scanned image PDFs are not supported.');
+    const issue = pages[0].items.filter(i => i.y < 60).map(i => i.s).join(' ').match(/([A-Z][a-z]+ \d{1,2}, \d{4})/);
+    style.issued = issue ? issue[1] : '';
+    const bom = parseBom(pages, style, warn);
+    style.bom = bom.lines; style.bomTotal = bom.total;
+    style.meas = parseMeasurements(pages, warn);
+    style.valid = validSizes(style, style.meas);
+    // colorway codes
+    const allCodes = [...new Set(pages.slice(0, 5).flatMap(p => p.items.map(i => i.s.trim())).filter(s => s.startsWith(style.code) && /^[A-Z0-9]+$/.test(s.slice(style.code.length)) && s.length > style.code.length && s.length <= style.code.length + 5))];
+    style.cwCode = t => allCodes.find(c => new RegExp(`\\b${c.slice(style.code.length)}\\b`).test(t)) || '';
+    return style;
+  }
+
+  function materialRows(style) {
+    const out = [];
+    for (const l of style.bom) {
+      const splits = sizeSplit(l, style);
+      splits.filter(s => s.note && !s.note.startsWith('Length from')).forEach(s => style.warnings.includes(`BOM line ${l.no}: ${s.note}`) || style.warnings.push(`BOM line ${l.no}: ${s.note}`));
+      const used = l.colors.filter(c => c.color || c.id);
+      if (!used.length) { const m = `BOM line ${l.no} (${l.code}): no color in any colorway.`; if (!style.warnings.includes(m)) style.warnings.push(m); }
+      for (const c of (used.length ? used : [{ title: '', color: '', id: '' }])) {
+        const ref = (c.color.match(/\(\s*([A-Z0-9]{8,})\s*\)/) || [])[1] || '';
+        const color = c.color.replace(/\(\s*[A-Z0-9]{8,}\s*\)/, '').trim();
+        for (const s of splits) {
+          const notes = [s.note];
+          if (!color) notes.push('Color missing');
+          if (l.mismatch) notes.push('Check row pairing in PDF');
+          out.push({
+            style: style.code, name: style.name, season: style.season, line: l.no, category: l.category, code: l.code, legacy: l.legacy,
+            product: l.product, matdesc: l.matdesc, placement: l.placement, locations: l.locations, uom: l.uom,
+            qty: /^[\d.]+$/.test(l.commonQty) ? +l.commonQty : l.commonQty, measure: l.measure,
+            cwCode: style.cwCode(c.title), cw: c.title, color, colorId: /^\d+$/.test(c.id) ? +c.id : c.id,
+            sizes: s.sizes, length: s.length, devType: l.devType, supplier: l.supplier, ref,
+            comments: l.comments, note: notes.filter(Boolean).join('; '), page: l.page,
+            flag: !color || l.mismatch || s.length === 'See Chart'
+          });
+        }
+      }
+    }
+    return out;
+  }
+  return { parse, materialRows, gName };
+})();
+
+
+/* ---------- Berne booking engine ---------- */
+  const M_PER_IN = 0.0254, YD_PER_IN = 1 / 36;
+  const nk = s => String(s == null ? '' : s).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const r4 = n => Math.round(n * 10000) / 10000;
+
+  async function readPdf(lib, data) {
+    const doc = await lib.getDocument({ data, isEvalSupported: false }).promise, pages = [];
+    for (let n = 1; n <= doc.numPages; n++) {
+      const p = await doc.getPage(n), vp = p.getViewport({ scale: 1 }), tc = await p.getTextContent();
+      pages.push({ n, w: vp.width, h: vp.height, items: tc.items.filter(i => i.str && i.str.trim()).map(i => {
+        const [x, y] = vp.convertToViewportPoint(i.transform[4], i.transform[5]);
+        return { x, y, w: i.width, s: i.str };
+      }) });
+    }
+    return pages;
+  }
+
+  /* ----- PO reader: every field is located by its WORDS, never by a fixed cell ----- */
+  const normSize = s => nk(s).replace(/^XXXL$/, '3XL').replace(/^XXL$/, '2XL');
+  const PO_COLS = [
+    ['desc', /STYLEDESCRIPTION|^DESCRIPTION$|ITEMDESCRIPTION/], ['ppc', /PIECESPERCARTON|PCSPERCARTON|PERCARTON|CASEPACK/],
+    ['xref', /^STYLE(XREF|CODE|NO)?$/], ['sku', /^SKU/], ['size', /^SIZE(XREF)?$/], ['qty', /^(ORDER)?(QTY|QUANTITY)$/],
+    ['hs', /HSCODE/], ['line', /^LINE#?(NO)?$/]
+  ];
+  const str = v => String(v == null ? '' : v).trim();
+  const toNum = v => { const t = str(v).replace(/[,\s]/g, ''); return /^-?\d+(\.\d+)?$/.test(t) ? +t : null; };
+
+  function findHeader(rows) {
+    for (let r = 0; r < rows.length; r++) {
+      for (const depth of [2, 1, 3]) {
+        const width = Math.max(...rows.slice(r, r + depth).map(x => (x || []).length), 0), cols = {};
+        for (let c = 0; c < width; c++) {
+          const text = nk(rows.slice(r, r + depth).map(x => str(x && x[c])).join(' '));
+          if (!text) continue;
+          const hit = PO_COLS.find(([k, re]) => !(k in cols) && re.test(text));
+          if (hit) cols[hit[0]] = c;
+        }
+        if ('desc' in cols && 'qty' in cols && 'size' in cols) return { r, depth, cols };
+      }
+    }
+    return null;
+  }
+  function labelValue(rows, re) {
+    for (const row of rows) for (let c = 0; c < (row || []).length; c++) {
+      if (!re.test(nk(row[c]))) continue;
+      for (let d = c + 1; d < row.length; d++) if (str(row[d])) return /:$/.test(str(row[d])) ? '' : str(row[d]);
+    }
+    return '';
+  }
+  function parsePo(sheets, fileName) {
+    for (const sh of sheets) {
+      const H = findHeader(sh.rows); if (!H) continue;
+      const top = sh.rows.slice(0, H.r), C = H.cols, lines = [], warnings = [];
+      const po = {
+        file: fileName, po: labelValue(top, /^PO(NO|NUMBER)?$/), vendor: labelValue(top, /^VENDOR/), origin: labelValue(top, /^COUNTRYOFORIGIN/),
+        destination: labelValue(top, /^DESTINATION/), orderDate: labelValue(top, /^ORDERDATE/), shipDate: labelValue(top, /SHIPDATE/), lines, warnings
+      };
+      if (!po.po) { po.po = fileName; warnings.push(`${fileName}: PO number label not found, file name used instead.`); }
+      let block = 0, printed = null;
+      for (let r = H.r + H.depth; r < sh.rows.length; r++) {
+        const row = sh.rows[r] || [], desc = str(row[C.desc]), qty = toNum(row[C.qty]), size = str(row[C.size]);
+        if (row.some(v => /^(GRAND\s*)?TOTAL\b/i.test(str(v)))) {
+          const nums = row.map(toNum).filter(v => v !== null);
+          printed = qty !== null ? qty : (nums.length ? Math.max(...nums) : null); continue;
+        }
+        if (desc && size && qty !== null) {
+          const token = nk(desc.split(/\s+/)[0]), xref = 'xref' in C ? nk(row[C.xref]) : '';
+          const suffix = xref.startsWith(token) ? xref.slice(token.length) : '';
+          lines.push({ po: po.po, row: r + 1, no: 'line' in C ? str(row[C.line]) : '', token, suffix, size: normSize(size), sizeText: size, qty, ppc: 'ppc' in C ? toNum(row[C.ppc]) : null, desc });
+          block += qty;
+        } else if (!desc && !size && qty !== null) {
+          if (qty !== block) warnings.push(`PO ${po.po}: subtotal ${qty} at row ${r + 1} differs from the lines read (${block}).`);
+          block = 0;
+        } else if (qty !== null && qty > 0) warnings.push(`PO ${po.po}: row ${r + 1} has quantity ${qty} but no ${desc ? 'size' : 'style'} - NOT included.`);
+      }
+      po.total = lines.reduce((a, l) => a + l.qty, 0); po.printed = printed;
+      if (printed !== null && printed !== po.total) warnings.push(`PO ${po.po}: printed total ${printed} differs from the lines read (${po.total}).`);
+      if (!lines.length) continue;
+      return po;
+    }
+    throw new Error(`${fileName}: no PO table found. A header row with "Style / Description", "Qty" and "Size" is needed.`);
+  }
+
+  /* ----- unique items across all tech packs ----- */
+  const isZip = l => /zipper|\bBAZ\b|BAZ-/i.test(l.product + ' ' + l.locations);
+  const NOT_SUPPLIER = /^(nominated|vendor sourced.*)?$/i;
+  function lineKind(l) {
+    if (/fabric/i.test(l.category)) return 'input';
+    if (/thread/i.test(l.product) || /cone/i.test(l.uom)) return 'input';
+    const m = l.measure.match(/(\d+(?:\.\d+)?)\s*@\s*(.+)$/);
+    if (m) {
+      if (/see chart/i.test(m[2])) return 'chart';
+      return isZip(l) ? 'sized' : 'cut';
+    }
+    return 'piece';
+  }
+  function inches(text) {
+    const m = String(text).match(/(\d+)?\s*(?:(\d+)\s*\/\s*(\d+))?\s*(?:in|")/i);
+    if (!m || (!m[1] && !m[2])) return null;
+    return (+m[1] || 0) + (m[2] ? +m[2] / +m[3] : 0);
+  }
+  // default per-garment consumption read from the tech pack; null = the tech pack does not give it
+  function defaults(l, unit) {
+    const kind = lineKind(l);
+    if (kind === 'input') return { unit: unit || (/thread/i.test(l.product) ? 'Mtr' : 'Yd'), per: null };
+    const m = l.measure.match(/(\d+(?:\.\d+)?)\s*@\s*(.+)$/);
+    if (kind === 'cut') {
+      const len = inches(m[2]), u = unit || 'Mtr';
+      return { unit: u, per: len === null ? null : Math.round(+m[1] * len * (u === 'Yd' ? YD_PER_IN : M_PER_IN) * 1e6) / 1e6 };
+    }
+    if (kind === 'chart' || kind === 'sized') return { unit: unit || 'Pcs', per: +m[1] };
+    const q = /^[\d.]+$/.test(l.commonQty) ? +l.commonQty : null;
+    return { unit: unit || (/set/i.test(l.product) && /snap set/i.test(l.product) ? 'Set' : 'Pcs'), per: q || null };
+  }
+  const lineKey = (st, l) => `${st.code}|${l.no}|${l.code}`;
+
+  function uniqueItems(styles) {
+    const map = new Map(), warns = [];
+    for (const st of styles) for (const l of st.bom) {
+      const key = nk(l.code) || nk(l.product);
+      let it = map.get(key);
+      if (!it) map.set(key, it = { key, code: l.code, name: l.product, category: l.category, uses: [], styles: [], supplier: '' });
+      else if (nk(it.name).slice(0, 20) !== nk(l.product).slice(0, 20)) warns.push(`Item code ${l.code} has different names: "${it.name}" and "${l.product}" (${st.code}). They are listed as one item.`);
+      it.uses.push({ key: lineKey(st, l), style: st, line: l, kind: lineKind(l) });
+      if (!it.styles.includes(st.code)) it.styles.push(st.code);
+      if (!it.supplier && !NOT_SUPPLIER.test(l.supplier.trim())) it.supplier = l.supplier.replace(/\d{4}\s*-\s*\d{4}|\(.*?\)/g, '').trim();
+    }
+    return { items: [...map.values()], warns: [...new Set(warns)] };
+  }
+
+  function chartLength(st, line, size, group) {
+    const word = (line.locations.match(/[A-Za-z]+/) || [''])[0].toLowerCase();
+    const zips = st.meas.poms.filter(p => /zipper.*length|length.*zipper/i.test(p.name));
+    let c = zips.filter(p => (p.name + ' ' + p.comment).toLowerCase().includes(word));
+    if (!c.length && word === 'fly') c = zips.filter(p => /front zipper/i.test(p.name));
+    const byInseam = new Map();
+    for (const p of c) { const m = p.comment.match(/(\d{2})\s*["”]?\s*inseam/i); if (m) byInseam.set(m[1], p); }
+    const p = byInseam.size ? byInseam.get(group) : c.length === 1 ? c[0] : null;
+    if (!p) return null;
+    const row = p.rows.find(r => r.group === group) || (p.rows.length === 1 ? p.rows[0] : null);
+    const v = row && row.values[Object.keys(row.values).find(z => normSize(z) === size)];
+    return v && !v.bad ? { text: `${v.text} In.`, value: v.value, pom: p.code } : null;
+  }
+
+  // PO size + X-ref suffix -> size and group of a tech pack
+  function resolveSize(st, pl) {
+    const w = pl.sizeText.toUpperCase().match(/^\s*(\d{2})\s*X\s*(\d{2})\s*$/);
+    let size, group;
+    if (w) { size = w[1]; group = w[2]; }
+    else {
+      size = pl.size;
+      const groups = [...new Set(st.valid.list.map(v => v.group))].filter(Boolean);
+      group = !groups.length ? '' : groups.includes(pl.suffix) ? pl.suffix : null;
+    }
+    const inChart = st.meas.sizes.some(z => normSize(z) === normSize(size));
+    const listed = st.valid.list.some(v => normSize(v.size) === normSize(size) && v.group === group);
+    const label = w ? `${size}X${group}` : `${pl.sizeText}${group ? ' ' + (group === 'R' ? 'Regular' : group === 'T' ? 'Tall' : group) : ''}`;
+    const order = (st.meas.sizes.findIndex(z => normSize(z) === normSize(size)) + 1) || 999;
+    return { size: normSize(size), group, label, inChart, listed, sort: (w ? +group : group === 'T' ? 2 : 1) * 1000 + order };
+  }
+
+  // match every PO line to a tech pack style + colorway
+  function matchOrders(styles, pos) {
+    const matched = [], warns = [], missing = new Map();
+    for (const po of pos) for (const pl of po.lines) {
+      const st = styles.filter(s => pl.token.startsWith(nk(s.code))).sort((a, b) => b.code.length - a.code.length)
+        .find(s => s.bom.some(l => l.colors.some(c => nk(s.cwCode(c.title)) === pl.token)));
+      if (!st) {
+        const base = styles.find(s => pl.token.startsWith(nk(s.code)) && /^[A-Z]{0,4}$/.test(pl.token.slice(nk(s.code).length)));
+        const k = `${po.po}|${pl.token}`, m = missing.get(k) || { po: po.po, token: pl.token, qty: 0, why: base ? `colorway is not in the ${base.code} BOM` : 'no tech pack uploaded' };
+        m.qty += pl.qty; missing.set(k, m); continue;
+      }
+      const sz = resolveSize(st, pl);
+      if (sz.group === null) warns.push(`PO ${pl.po} line ${pl.no} ${pl.token} size ${pl.sizeText}: length (Regular/Tall) cannot be told from the style X-ref "${pl.token}${pl.suffix}". Zipper length and size need checking.`);
+      else if (!sz.inChart) warns.push(`PO ${pl.po} line ${pl.no} ${pl.token} size ${sz.label}: size is not in the measurement chart.`);
+      else if (!sz.listed) warns.push(`PO ${pl.po} line ${pl.no} ${pl.token} size ${sz.label} (${pl.qty} pcs): not in the tech pack size list. It is booked, please confirm with Berne.`);
+      matched.push({ ...pl, style: st, sz });
+    }
+    for (const m of missing.values()) warns.push(`PO ${m.po} ${m.token}: ${m.qty} pcs NOT booked - ${m.why}.`);
+    return { matched, warns };
+  }
+
+  /* ----- booking ----- */
+  // colour of this BOM line for the colorway of a PO line; undefined = the line is not used in that colorway
+  const colorFor = (st, line, p) => line.colors.find(c => nk(st.cwCode(c.title)) === p.token && (c.color || c.id));
+  const isUsed = (use, matched) => matched.some(p => p.style === use.style && colorFor(use.style, use.line, p));
+
+  // opt: {keys:[item keys], cons:{lineKey:{per,unit,waste}}, supplier:{itemKey:name}, waste, roundPcs, roundLen, mode:'garment'|'item'}
+  function createBooking(styles, pos, opt) {
+    const U = uniqueItems(styles), M = matchOrders(styles, pos), warns = [...M.warns], rows = [];
+    const chosen = U.items.filter(i => opt.keys.includes(i.key));
+    for (const it of chosen) {
+      const before = rows.length;
+      for (const u of it.uses) {
+        const { style: st, line: l } = u, mine = M.matched.filter(p => p.style === st && colorFor(st, l, p));
+        if (!mine.length) continue;
+        const ov = (opt.cons || {})[u.key] || {}, d = defaults(l, ov.unit);
+        const per = ov.per !== undefined && ov.per !== '' && ov.per !== null ? +ov.per : d.per;
+        if (!(per > 0)) { warns.push(`${st.code} item ${l.code} "${l.product}" (BOM line ${l.no}): consumption not entered - NOT booked.`); continue; }
+        const waste = ov.waste !== undefined && ov.waste !== '' ? +ov.waste : +opt.waste || 0;
+        const step = (d.unit === 'Mtr' || d.unit === 'Yd' ? +opt.roundLen : +opt.roundPcs) || 1;
+        const agg = new Map();
+        for (const p of mine) {
+          const cw = colorFor(st, l, p);
+          let itemSize = '', note = [], lenSort = 0;
+          if (u.kind === 'chart') {
+            const len = p.sz.group === null ? null : chartLength(st, l, p.sz.size, p.sz.group);
+            if (len) { itemSize = len.text; lenSort = len.value; } else { itemSize = 'CHECK'; note.push('Length not found in measurement chart'); }
+          } else if (u.kind === 'sized' || u.kind === 'cut') {
+            itemSize = (l.measure.match(/@\s*(.+)$/) || [])[1] || '';
+          }
+          if (!p.sz.listed) note.push('Size not in tech pack size list');
+          const ref = (cw.color.match(/\(\s*([A-Z0-9]{8,})\s*\)/) || [])[1] || '';
+          const color = cw.color.replace(/\(\s*[A-Z0-9]{8,}\s*\)/, '').trim();
+          if (!color) note.push('Item color missing in BOM');
+          const gsize = opt.mode === 'item' ? '' : p.sz.label;
+          const k = [p.po, p.token, gsize, itemSize].join('|');
+          let a = agg.get(k);
+          if (!a) agg.set(k, a = {
+            'PO No': p.po, 'Style': st.code, 'Style name': st.name, 'Garment color': cw.title, 'Colorway code': p.token,
+            'Item code': l.code, 'Item name': l.product, 'Category': l.category, 'Placement': l.locations, 'BOM line': l.no,
+            'Supplier': (opt.supplier || {})[it.key] ?? it.supplier, 'Supplier ref': ref, 'Item color': color, 'Color ID': cw.id,
+            'Garment size': gsize, 'Item size / length': itemSize, 'GMT qty': 0, 'Consumption': per, 'Wastage %': waste, 'Unit': d.unit,
+            _item: it.key, _use: u.key, _sizes: [], _notes: new Set(), _sort: p.sz.sort, _len: lenSort, _step: step, _lines: []
+          });
+          a['GMT qty'] += p.qty; if (!a._sizes.includes(p.sz.label)) a._sizes.push(p.sz.label);
+          a._sort = Math.min(a._sort, p.sz.sort); note.forEach(n => a._notes.add(n)); a._lines.push(`${p.po}|${p.row}`);
+        }
+        for (const a of agg.values()) {
+          if (opt.mode === 'item') a['Garment size'] = a._sizes.join(', ');
+          const req = a['GMT qty'] * per * (1 + waste / 100);
+          a['Required'] = r4(req); a['Book qty'] = r4(Math.ceil(req / step - 1e-7) * step); a['Remarks'] = [...a._notes].join('; ');
+          rows.push(a);
+        }
+      }
+      if (rows.length === before) warns.push(`Item ${it.code} "${it.name}": no booking rows (no matching PO quantity, color or consumption).`);
+    }
+    const order = new Map(chosen.map((c, i) => [c.key, i]));
+    rows.sort((a, b) => order.get(a._item) - order.get(b._item) || a['PO No'].localeCompare(b['PO No']) || a.Style.localeCompare(b.Style) ||
+      a['Colorway code'].localeCompare(b['Colorway code']) || a['BOM line'] - b['BOM line'] || a._sort - b._sort || a._len - b._len);
+    return { rows, warns: [...new Set(warns)], summary: summarize(rows), matched: M.matched };
+  }
+
+  // the same item (code + color + length + unit + supplier) combined across styles and POs
+  function summarize(rows) {
+    const m = new Map();
+    for (const r of rows) {
+      const k = [r._item, nk(r['Item color']), r['Color ID'], r['Item size / length'], r.Unit, r.Supplier].join('|');
+      let a = m.get(k);
+      if (!a) m.set(k, a = { 'Item code': r['Item code'], 'Item name': r['Item name'], 'Supplier': r.Supplier, 'Item color': r['Item color'], 'Color ID': r['Color ID'], 'Item size / length': r['Item size / length'], 'Styles': new Set(), 'PO No': new Set(), 'Required': 0, 'Book qty': 0, 'Unit': r.Unit, _item: r._item, _len: r._len });
+      a.Styles.add(r.Style); a['PO No'].add(r['PO No']); a.Required = r4(a.Required + r.Required); a['Book qty'] = r4(a['Book qty'] + r['Book qty']);
+    }
+    const items = [...new Set(rows.map(r => r._item))];
+    return [...m.values()].map(a => ({ ...a, Styles: [...a.Styles].join(', '), 'PO No': [...a['PO No']].join(', ') }))
+      .sort((a, b) => items.indexOf(a._item) - items.indexOf(b._item) || String(a['Item color']).localeCompare(String(b['Item color'])) || a._len - b._len);
+  }
+
+  // garments covered, each PO line counted once
+  function garmentQty(rows, matched) {
+    const keys = new Set(rows.flatMap(r => r._lines));
+    return matched.filter(p => keys.has(`${p.po}|${p.row}`)).reduce((a, p) => a + p.qty, 0);
+  }
+
+  const COLS = ['PO No', 'Style', 'Style name', 'Garment color', 'Colorway code', 'Item code', 'Item name', 'Category', 'Placement', 'BOM line', 'Supplier', 'Supplier ref', 'Item color', 'Color ID', 'Garment size', 'Item size / length', 'GMT qty', 'Consumption', 'Wastage %', 'Required', 'Book qty', 'Unit', 'Remarks'];
+  const SUM_COLS = ['Item code', 'Item name', 'Supplier', 'Item color', 'Color ID', 'Item size / length', 'Styles', 'PO No', 'Required', 'Book qty', 'Unit'];
+
+  /* ----- Excel export (self-contained .xlsx writer, no external library) ----- */
+  const xesc = s => String(s).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const colName = n => { let s = ''; n++; while (n) { n--; s = String.fromCharCode(65 + n % 26) + s; n = Math.floor(n / 26); } return s; };
+  const CRC = Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+  const crc32 = b => { let c = 0xFFFFFFFF; for (const x of b) c = CRC[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  function zip(files) {
+    const enc = new TextEncoder(), parts = [], dir = []; let off = 0;
+    const rec = (len, fill) => { const b = new Uint8Array(len); fill(new DataView(b.buffer)); return b; };
+    for (const [name, text] of files) {
+      const n = enc.encode(name), d = enc.encode(text), crc = crc32(d);
+      const local = rec(30, v => { v.setUint32(0, 0x04034b50, true); v.setUint16(4, 20, true); v.setUint16(12, 33, true); v.setUint32(14, crc, true); v.setUint32(18, d.length, true); v.setUint32(22, d.length, true); v.setUint16(26, n.length, true); });
+      dir.push(rec(46, v => { v.setUint32(0, 0x02014b50, true); v.setUint16(4, 20, true); v.setUint16(6, 20, true); v.setUint16(14, 33, true); v.setUint32(16, crc, true); v.setUint32(20, d.length, true); v.setUint32(24, d.length, true); v.setUint16(28, n.length, true); v.setUint32(42, off, true); }), n);
+      parts.push(local, n, d); off += 30 + n.length + d.length;
+    }
+    const size = dir.reduce((a, b) => a + b.length, 0);
+    const end = rec(22, v => { v.setUint32(0, 0x06054b50, true); v.setUint16(8, files.length, true); v.setUint16(10, files.length, true); v.setUint32(12, size, true); v.setUint32(16, off, true); });
+    const all = [...parts, ...dir, end], out = new Uint8Array(all.reduce((a, b) => a + b.length, 0));
+    let p = 0; for (const b of all) { out.set(b, p); p += b.length; }
+    return out;
+  }
+  // styles: 0 normal, 1 header, 2 cell, 3 flagged, 4 subtotal, 5 title
+  const STYLES = '<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="4"><font><sz val="10"/><name val="Calibri"/></font><font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><b/><sz val="10"/><name val="Calibri"/></font><font><b/><sz val="14"/><name val="Calibri"/></font></fonts><fills count="5"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1F3864"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFE699"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFD9E2F3"/></patternFill></fill></fills><borders count="2"><border/><border><left style="thin"><color rgb="FFBFBFBF"/></left><right style="thin"><color rgb="FFBFBFBF"/></right><top style="thin"><color rgb="FFBFBFBF"/></top><bottom style="thin"><color rgb="FFBFBFBF"/></bottom></border></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="6"><xf/><xf fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf borderId="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf fillId="3" borderId="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf fontId="2" fillId="4" borderId="1" applyFont="1" applyFill="1" applyBorder="1"/><xf fontId="3" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
+  function sheetXml(sh) {
+    const data = sh.rows.map((r, i) => `<row r="${i + 1}">` + r.map((c, j) => {
+      const ref = colName(j) + (i + 1), s = c.s === undefined ? 2 : c.s;
+      if (typeof c.v === 'number' && isFinite(c.v)) return `<c r="${ref}" s="${s}"><v>${c.v}</v></c>`;
+      return c.v === '' || c.v == null ? `<c r="${ref}" s="${s}"/>` : `<c r="${ref}" s="${s}" t="inlineStr"><is><t xml:space="preserve">${xesc(c.v)}</t></is></c>`;
+    }).join('') + '</row>').join('');
+    const pane = sh.freeze ? `<pane ySplit="${sh.freeze}" topLeftCell="A${sh.freeze + 1}" activePane="bottomLeft" state="frozen"/>` : '';
+    return `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0">${pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight="13"/><cols>${sh.widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols><sheetData>${data}</sheetData><pageMargins left="0.25" right="0.25" top="0.4" bottom="0.4" header="0.2" footer="0.2"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/></worksheet>`;
+  }
+  function writeXlsx(sheets) {
+    const X = '<?xml version="1.0" encoding="UTF-8"?>', R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships', CT = 'application/vnd.openxmlformats-officedocument.spreadsheetml.';
+    return zip([
+      ['[Content_Types].xml', `${X}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${CT}sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="${CT}styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${CT}worksheet+xml"/>`).join('')}</Types>`],
+      ['_rels/.rels', `${X}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+      ['xl/workbook.xml', `${X}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${R}"><sheets>${sheets.map((s, i) => `<sheet name="${xesc(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>`],
+      ['xl/_rels/workbook.xml.rels', `${X}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${R}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length + 1}" Type="${R}/styles" Target="styles.xml"/></Relationships>`],
+      ['xl/styles.xml', STYLES],
+      ...sheets.map((s, i) => [`xl/worksheets/sheet${i + 1}.xml`, sheetXml(s)])
+    ]);
+  }
+
+  function bookingSheets(result, styles, pos, date) {
+    const head = cols => cols.map(v => ({ v, s: 1 }));
+    const width = c => ({ 'Item name': 34, 'Placement': 28, 'Style name': 22, 'Remarks': 28, 'Garment size': 14, 'Item color': 16, 'Item size / length': 14, 'Supplier': 16, 'Supplier ref': 15, 'Garment color': 14, 'Styles': 16, 'PO No': 10 }[c] || 10);
+    const title = t => [[{ v: t, s: 5 }], [{ v: `Buyer: Berne   |   PO: ${pos.map(p => p.po).join(', ')}   |   Vendor: ${[...new Set(pos.map(p => p.vendor).filter(Boolean))].join(', ')}   |   Latest ship date: ${[...new Set(pos.map(p => p.shipDate).filter(Boolean))].join(', ')}   |   Created: ${date}`, s: 0 }], []];
+    // detail: subtotal after each item + PO + style + colorway + BOM line
+    const detail = [...title('MATERIAL BOOKING - size and color wise'), head(COLS)];
+    let group = null, g = [];
+    const key = r => [r._item, r['PO No'], r._use, r['Colorway code']].join('|');
+    const flush = () => { if (!g.length) return; detail.push(COLS.map(c => ({ v: c === 'Item name' ? 'Sub total' : ['GMT qty', 'Required', 'Book qty'].includes(c) ? r4(g.reduce((a, r) => a + r[c], 0)) : c === 'Unit' ? g[0].Unit : '', s: 4 }))); g = []; };
+    for (const r of result.rows) { if (key(r) !== group) { flush(); group = key(r); } g.push(r); detail.push(COLS.map(c => ({ v: c === 'Color ID' && /^\d+$/.test(r[c]) ? +r[c] : r[c], s: r.Remarks ? 3 : 2 }))); }
+    flush();
+    const summary = [...title('ITEM SUMMARY - same item combined across styles and POs'), head(SUM_COLS)];
+    let last = null, s = [];
+    const total = () => { if (!s.length) return; summary.push(SUM_COLS.map(c => ({ v: c === 'Item name' ? 'Item total' : c === 'Required' || c === 'Book qty' ? r4(s.reduce((a, r) => a + r[c], 0)) : c === 'Unit' ? [...new Set(s.map(r => r.Unit))].length === 1 ? s[0].Unit : 'MIXED' : '', s: 4 }))); s = []; };
+    for (const r of result.summary) { if (r._item !== last) { total(); last = r._item; } s.push(r); summary.push(SUM_COLS.map(c => ({ v: r[c] }))); }
+    total();
+    const cc = ['Item code', 'Item name', 'Style', 'BOM line', 'Placement', 'Consumption', 'Unit', 'Wastage %'];
+    const seen = new Set(), cons = [head(cc)];
+    for (const r of result.rows) if (!seen.has(r._use)) { seen.add(r._use); cons.push(cc.map(c => ({ v: r[c] }))); }
+    const notes = [head(['Check before sending']), ...(result.warns.length ? result.warns : ['No warnings.']).map(w => [{ v: w }]), [], head(['Tech packs used']), ...styles.map(st => [{ v: `${st.code} ${st.name} - spec issued ${st.issued} - ${st.file}` }])];
+    return [
+      { name: 'Booking', rows: detail, widths: COLS.map(width), freeze: 4 },
+      { name: 'Item Summary', rows: summary, widths: SUM_COLS.map(width), freeze: 4 },
+      { name: 'Consumption', rows: cons, widths: [10, 40, 10, 9, 40, 12, 8, 10], freeze: 1 },
+      { name: 'Notes', rows: notes, widths: [120], freeze: 0 }
+    ];
+  }
+
+  const api = { parse: SpecParser.parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, summarize, garmentQty, defaults, chartLength, bookingSheets, writeXlsx, COLS, SUM_COLS };
+  if (typeof module !== 'undefined') module.exports = api; else root.Berne = api;
+})(typeof self !== 'undefined' ? self : this);

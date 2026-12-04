@@ -1,10 +1,11 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Booking Automation - Montbell</title>
+<title>Booking Automation</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
 <script src="core.js"></script>
+<script src="berne.js"></script>
 <style>
 :root{--bg:#f6f7f9;--card:#fff;--tx:#1b1f24;--mu:#667085;--bd:#d9dde3;--ac:#1f3864;--ok:#157f3b;--bad:#b42318}
 @media(prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1d2128;--tx:#e8eaee;--mu:#9aa3b2;--bd:#343b46;--ac:#7aa2f7;--ok:#4ade80;--bad:#f87171}.mm{background:#5a1f1c!important;color:#ffb4ab!important}.nt{background:#5a4a12!important;color:#fff!important}}
@@ -20,10 +21,12 @@ button.p{background:var(--ac);color:#fff;border-color:var(--ac)}button:disabled{
 .wrap{overflow:auto;max-height:62vh}table{border-collapse:collapse;width:100%}th,td{border:1px solid var(--bd);padding:4px 8px;text-align:left;white-space:nowrap}
 th{position:sticky;top:0;background:var(--ac);color:#fff}td.n{text-align:right}td.w{white-space:normal;min-width:200px}#msg{margin:10px 0 0}
 .tot{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}.tot input{width:120px;text-align:right;font-weight:bold;padding:7px}
-#wn{border-color:#d9a400}#wn li{margin:2px 0}@media print{.noprint{display:none}}
+#wn,.bnwarn{border-color:#d9a400}#wn li,.bnwarn li{margin:2px 0}.buyer{margin:6px 0 12px}[hidden]{display:none!important}@media print{.noprint{display:none}}
 </style></head><body><main>
-<h1>Booking Automation <small class="mu">Montbell 27SS</small></h1>
+<h1>Booking Automation <small class="mu" id="bt">Montbell 27SS</small></h1>
 <p class="mu noprint">Files are read in your browser only. Nothing is uploaded to any server.</p>
+<div class="buyer noprint"><label for="buyer" style="display:inline">Buyer</label> <select id="buyer"><option value="montbell">Montbell</option><option value="berne">Berne</option></select></div>
+<div id="buyer-montbell">
 <div class="tabs noprint" style="margin-bottom:12px"><button id="m1" class="on">Create booking</button><button id="m2">Check booking</button></div>
 <div class="card noprint"><div class="grid">
 <div><label>BOM (PDF)</label><input type="file" id="fb" accept=".pdf"></div>
@@ -49,6 +52,8 @@ Round up to <input type="number" id="pr" value="5" min="1"> &nbsp;Allowed surplu
 <div class="mu" style="margin-top:6px">Red cell = mismatch (row fails). Amber cell = note only (item name / description) - does not fail the row. Booking PDFs of different layouts are read by their column header names. PASS if (required, rounded up to a whole unit) - tolerance &lt;= booked &lt;= (required rounded up to the rounding value) x (1 + surplus).</div></div>
 <div class="card" id="ko" hidden><div class="chips" id="chips"></div><div class="mu" id="meta"></div>
 <div class="noprint" style="margin:8px 0"><select id="flt"><option value="all">Show all rows</option><option value="fail">Only failures</option></select> <button id="kx">Download Excel</button></div><div class="wrap" id="kt"></div></div></div>
+</div>
+<div id="buyer-berne" hidden></div>
 </main>
 <script>
 const $=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -114,4 +119,9 @@ $("kt").innerHTML=tbl(KC,rows,(c,r)=>(r._bad.includes(c)||(c=="Status"&&r.Status
 $("kx").onclick=async()=>{if(!CK)return;const wb=Core.buildCheckWorkbook(ExcelJS,CK,KC),buf=await wb.xlsx.writeBuffer(),a=document.createElement("a");
 a.href=URL.createObjectURL(new Blob([buf],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));a.download="booking_check_report.xlsx";a.click()};
 setMode(1);
+</script>
+<script src="berne-ui.js"></script>
+<script>
+(function(){const s=document.getElementById("buyer"),show=b=>{s.value=b;document.getElementById("buyer-montbell").hidden=b!="montbell";document.getElementById("buyer-berne").hidden=b!="berne";document.getElementById("bt").textContent=b=="berne"?"Berne":"Montbell 27SS"};
+s.onchange=()=>{show(s.value);history.replaceState(null,"","#"+s.value)};show(location.hash=="#berne"?"berne":"montbell")})();
 </script></body></html>
