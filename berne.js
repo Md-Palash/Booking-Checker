@@ -52,108 +52,148 @@ const SpecParser = (() => {
   }
 
   /* ----- BOM ----- */
+  // columns are recognised by the WHOLE wording of each heading (all its lines joined), never by position or by a single word
+  const HEADINGS = [['image', /^image$/], ['main', /^mainmaterial$/], ['product', /^product$/], ['code', /^materialcode$/], ['legacy', /^legacy(part)?#?$/],
+    ['matdesc', /^materialdescription$/], ['mtype', /^(material)?type$/], ['subtype', /^(material)?subtype$/], ['placement', /^placement$/], ['locations', /^locations?$/],
+    ['comments', /^trackingcomments?$/], ['uom', /^uom$/], ['commonQty', /^commonqty$/], ['measure', /^(qty)?measurement$/], ['devType', /^componentdevelopmenttype$/], ['supplier', /^supplier$/]];
+  const range = items => { const f = footer(items), m = f && f.s.match(/(\d+)\s*-\s*(\d+) of (\d+)/); return m ? { from: +m[1], to: +m[2], of: +m[3] } : null; };
+
   function bomColumns(p) {
-    const head = p.items.filter(i => i.y > 80 && i.y < 150);
-    const product = head.find(i => i.s.trim() === 'Product');
-    if (!product) return null;
-    const hasLeft = head.some(i => i.s.trim() === 'Legacy');
-    const hasRight = head.some(i => /^Development$/.test(i.s.trim()));
-    if (!hasLeft && !hasRight) return null;
-    const at = re => head.filter(i => re.test(i.s.trim())).sort((a, b) => a.x - b.x)[0];
-    const cols = [{ key: 'product', x: product.x }];
-    const add = (key, it) => { if (it) cols.push({ key, x: it.x }); };
-    if (hasLeft) {
-      add('code', head.filter(i => i.s.trim() === 'Material').sort((a, b) => a.x - b.x)[0]);
-      add('legacy', at(/^Legacy$/));
-      const mats = head.filter(i => i.s.trim() === 'Material').sort((a, b) => a.x - b.x);
-      add('matdesc', at(/^Material Description$/) || mats[1]);
-      add('placement', at(/^Placement$/));
-      add('locations', at(/^Locations$/));
-      add('comments', at(/^Tracking$/));
-      add('uom', at(/^UOM$/));
+    if (!p.items.some(i => i.s.trim() === 'Placements' && i.y < 80)) return null;
+    let head = p.items.filter(i => i.y > 80 && i.y < 150);
+    if (!head.some(i => /^(Image|Product)$/.test(i.s.trim()))) return null;
+    const sup = head.find(i => i.s.trim() === 'Supplier');
+    const tops = head.filter(i => /^Color( Speci.*)?$/.test(i.s.trim()) && (!sup || i.x > sup.x + 20)).sort((a, b) => a.x - b.x);
+    const nameY = tops.length ? Math.min(...tops.map(i => i.y)) : 0;
+    const row = tops.filter(i => i.y - nameY < 5);
+    const colorX = row.length > 1 ? row[0].x - 8 : Infinity;
+    const top = Math.min(...head.map(i => i.y));
+    const idY = head.filter(i => i.x > colorX && /^(ID|Component ID)$/.test(i.s.trim())).map(i => i.y);
+    const headBottom = idY.length ? Math.max(...idY)
+      : Math.max(...head.filter(i => i.y <= top + 20 && /^(Image|Product|Material|Code|Comments|Type|Subtype|Part #|Description|Measurement|Qty|UOM|Locations|Placement|Development|Supplier)$/.test(i.s.trim())).map(i => i.y));
+    // heading fragments that overlap horizontally belong to one column
+    const parts = head.filter(i => i.x < colorX && i.y <= headBottom + 2).sort((a, b) => a.x - b.x), groups = [];
+    for (const it of parts) {
+      const g = groups[groups.length - 1];
+      if (g && it.x < g.end - 0.5) { g.items.push(it); g.end = Math.max(g.end, it.x + it.w); }
+      else groups.push({ x: it.x, end: it.x + it.w, items: [it] });
+    }
+    const cols = [], unknown = [];
+    for (const g of groups) {
+      const text = cellText(g.items), word = text.toLowerCase().replace(/[^a-z#]/g, '');
+      const hit = HEADINGS.find(([, re]) => re.test(word));
+      if (!hit) unknown.push(text);
+      cols.push({ key: hit ? hit[0] : 'other' + cols.length, x: g.x });
     }
     const colorways = [];
-    if (hasRight) {
-      add('commonQty', at(/^Common$/));
-      add('measure', at(/^Measurement$/));
-      add('devType', at(/^Development$/));
-      add('supplier', at(/^Supplier$/));
-      const sup = at(/^Supplier$/);
-      const tops = head.filter(i => /^Color( Speci.*)?$/.test(i.s.trim()) && (!sup || i.x > sup.x + 20)).sort((a, b) => a.x - b.x);
-      const nameY = tops.length ? Math.min(...tops.map(i => i.y)) : 0;
-      const row = tops.filter(i => i.y - nameY < 5);
-      for (let k = 0; k + 1 < row.length; k += 2) {
-        const nameX = row[k].x, specX = row[k + 1].x, end = row[k + 2] ? row[k + 2].x - 8 : p.w;
-        const title = cellText(head.filter(i => i.y < nameY - 8 && i.x >= nameX - 8 && i.x < end));
-        const n = k / 2;
-        cols.push({ key: 'c' + n + 'name', x: nameX }, { key: 'c' + n + 'id', x: specX });
-        colorways.push({ n, title });
-      }
+    for (let k = 0; k + 1 < row.length; k += 2) {
+      const nameX = row[k].x, specX = row[k + 1].x, end = row[k + 2] ? row[k + 2].x - 8 : p.w;
+      const title = cellText(head.filter(i => i.y < nameY - 8 && i.x >= nameX - 8 && i.x < end));
+      const n = k / 2;
+      cols.push({ key: 'c' + n + 'name', x: nameX }, { key: 'c' + n + 'id', x: specX });
+      colorways.push({ n, title });
     }
     cols.sort((a, b) => a.x - b.x);
-    const headBottom = Math.max(...head.filter(i => /^(Product|ID|Component ID|Code|Comments|Type|Part #)$/.test(i.s.trim())).map(i => i.y));
-    return { cols, colorways, headBottom, productX: product.x, hasLeft, hasRight };
+    const has = k => cols.some(c => c.key === k);
+    const hasLeft = has('code') || has('legacy'), hasRight = has('devType');
+    if (!hasLeft && !colorways.length) return null;
+    const product = cols.find(c => c.key === 'product');
+    const firstData = cols.find(c => c.key !== 'image' && !/^c\d/.test(c.key));
+    return { cols, colorways, headBottom, productX: product ? product.x : null, catX: (product || firstData || cols[0]).x, hasLeft, hasRight, unknown };
   }
 
-  function bomRows(p, C) {
+  // `given` = row positions taken from the item page, for continuation pages that have no Product column
+  function bomRows(p, C, given) {
     const f = footer(p.items);
     const bottom = f ? f.y - 5 : p.h - 20;
     const colOf = x => { let k = null; for (const c of C.cols) if (x >= c.x - 5) k = c.key; return k; };
     const body = p.items.filter(i => i.y > C.headBottom + 6 && i.y < bottom);
-    const cats = body.filter(i => i.x < C.productX - 40 && /\(\d+\)\s*$/.test(i.s));
-    const prod = body.filter(i => colOf(i.x) === 'product').sort((a, b) => a.y - b.y);
-    const starts = [];
-    let last = -99;
-    for (const i of prod) { if (i.y - last > 13) starts.push(i.y); last = Math.max(last, i.y); }
-    return starts.map((y, n) => {
+    const cats = body.filter(i => i.x < C.catX - 40 && /\(\d+\)\s*$/.test(i.s));
+    let starts = given;
+    if (C.productX !== null) {
+      starts = [];
+      let last = -99;
+      for (const i of body.filter(i => colOf(i.x) === 'product').sort((a, b) => a.y - b.y)) { if (i.y - last > 13) starts.push(i.y); last = Math.max(last, i.y); }
+    }
+    const lastCat = [...cats].sort((a, b) => b.y - a.y)[0];
+    return (starts || []).map((y, n) => {
       const y1 = n + 1 < starts.length ? starts[n + 1] - 6 : bottom;
       const cells = {};
       for (const i of body) {
         if (i.y < y - 6 || i.y >= y1 || cats.includes(i)) continue;
         const k = colOf(i.x); if (k) (cells[k] = cells[k] || []).push(i);
       }
-      const row = {};
+      const row = { y };
       for (const k in cells) row[k] = cellText(cells[k]);
       const cat = cats.filter(c => c.y < y).sort((a, b) => b.y - a.y)[0];
       row.category = cat ? cat.s.replace(/\s*\(\d+\)\s*$/, '') : null;
-      row.trailingCat = cats.length ? cats.sort((a, b) => b.y - a.y)[0].s.replace(/\s*\(\d+\)\s*$/, '') : null;
+      row.trailingCat = lastCat ? lastCat.s.replace(/\s*\(\d+\)\s*$/, '') : null;
       return row;
     });
   }
 
   function parseBom(pages, style, warn) {
-    const left = [], right = [];
-    let total = null, carryL = '';
-    for (const p of pages) {
+    // pages showing the same "Displaying a - b" range are one table cut sideways
+    const sets = [];
+    for (let n = 0; n < pages.length; n++) {
+      let p = pages[n];
       const C = bomColumns(p); if (!C) continue;
-      total = totalOf(p.items) || total;
-      const rows = bomRows(p, C);
-      if (C.hasLeft) {
-        for (const r of rows) { if (r.category) carryL = r.category; r.category = carryL; r.page = p.n; left.push(r); }
-        if (rows.length && rows[0].trailingCat) carryL = rows[0].trailingCat;
+      // a very tall row can run over to the next page: that page holds only the rest of the text and the "Displaying" line
+      const next = pages[n + 1];
+      if (!range(p.items) && next && range(next.items) && !next.items.some(i => i.s.trim() === 'Placements' && i.y < 80)) {
+        const f = footer(next.items);
+        p = { ...p, h: p.h + next.h, items: [...p.items.filter(i => !/^Page \d+ of \d+$/.test(i.s.trim())),
+          ...next.items.filter(i => i.y > 20 && i.y <= f.y).map(i => ({ ...i, y: i.y + p.h }))] };
       }
-      if (C.hasRight) {
-        for (const r of rows) {
-          r.colors = C.colorways.map(cw => ({ title: cw.title, color: r['c' + cw.n + 'name'] || '', id: r['c' + cw.n + 'id'] || '' }));
-          r.rpage = p.n; right.push(r);
-        }
-      }
+      const r = range(p.items), prev = sets[sets.length - 1];
+      let set = r ? sets.find(s => s.r && s.r.from === r.from && s.r.to === r.to) : null;
+      if (!set && !r && !C.hasLeft) set = prev;
+      if (!set) sets.push(set = { r, pages: [] });
+      set.pages.push({ p, C });
+      C.unknown.forEach(u => warn(`Page ${p.n}: BOM column "${u}" is not recognised and was skipped.`));
     }
-    if (!left.length) { warn('No BOM placement table found.'); return { lines: [], total }; }
-    if (left.length !== right.length) warn(`BOM columns do not pair up (${left.length} item rows, ${right.length} color rows). Check this file by hand.`);
-    const norm = s => (s || '').replace(/\W/g, '').toLowerCase().slice(0, 14);
-    const lines = left.map((l, i) => {
-      const r = right[i] || { colors: [] };
-      const mismatch = right[i] && norm(l.product) !== norm(r.product);
-      if (mismatch) warn(`BOM line ${i + 1}: item names differ between page ${l.page} and ${r.rpage}.`);
-      return {
-        no: i + 1, category: l.category, code: l.code || '', legacy: l.legacy || '', product: l.product || '',
-        matdesc: l.matdesc || '', placement: l.placement || '', locations: l.locations || '', comments: l.comments || '',
-        uom: l.uom || '', commonQty: r.commonQty || '', measure: r.measure || '', devType: r.devType || '',
-        supplier: r.supplier || '', colors: r.colors, page: r.rpage && r.rpage !== l.page ? `${l.page}, ${r.rpage}` : `${l.page}`,
-        mismatch
-      };
-    });
+    const lines = [], norm = s => (s || '').replace(/\W/g, '').toLowerCase().slice(0, 14);
+    let total = null, carry = '';
+    sets.sort((a, b) => (a.r ? a.r.from : 0) - (b.r ? b.r.from : 0));
+    for (const set of sets) {
+      if (set.r) total = set.r.of;
+      const main = set.pages.find(x => x.C.hasLeft);
+      if (!main) { warn(`Page ${set.pages[0].p.n}: color columns without an item table.`); continue; }
+      const rows = bomRows(main.p, main.C);
+      const expected = set.r ? set.r.to - set.r.from + 1 : rows.length;
+      if (rows.length !== expected) warn(`Page ${main.p.n}: ${expected} item rows expected, ${rows.length} read. Check this page by hand.`);
+      const extra = set.pages.filter(x => x !== main).map(x => {
+        const other = bomRows(x.p, x.C, rows.map(r => r.y));
+        if (other.length !== rows.length) warn(`Page ${x.p.n}: ${other.length} rows, but page ${main.p.n} has ${rows.length}. Check the colors by hand.`);
+        return { ...x, rows: other };
+      });
+      const all = [{ ...main, rows }, ...extra];
+      rows.forEach((l, k) => {
+        if (l.category) carry = l.category;
+        const cell = key => { for (const x of all) if (x.rows[k] && x.rows[k][key]) return x.rows[k][key]; return ''; };
+        const colors = [], used = [main.p.n];
+        let mismatch = false;
+        for (const x of all) {
+          const r = x.rows[k]; if (!r) continue;
+          if (x !== all[0] && r.product && norm(r.product) !== norm(l.product)) { mismatch = true; warn(`BOM line ${lines.length + 1}: item names differ between page ${main.p.n} and ${x.p.n}.`); }
+          for (const cw of x.C.colorways) if (!colors.some(c => c.title === cw.title)) {
+            colors.push({ title: cw.title, color: r['c' + cw.n + 'name'] || '', id: r['c' + cw.n + 'id'] || '' });
+            if (!used.includes(x.p.n)) used.push(x.p.n);
+          }
+        }
+        lines.push({
+          no: lines.length + 1, category: carry, code: cell('code'), legacy: cell('legacy'), product: cell('product'),
+          matdesc: cell('matdesc'), materialType: cell('mtype'), subtype: cell('subtype'), mainMaterial: !!cell('main'), placement: cell('placement'), locations: cell('locations'), comments: cell('comments'),
+          uom: cell('uom'), commonQty: cell('commonQty'), measure: cell('measure'), devType: cell('devType'),
+          supplier: cell('supplier'), colors, page: used.join(', '), mismatch
+        });
+      });
+      if (rows.length && rows[0].trailingCat) carry = rows[0].trailingCat;
+    }
+    if (!lines.length) { warn('No BOM placement table found.'); return { lines: [], total }; }
+    const titles = [...new Set(lines.flatMap(l => l.colors.map(c => c.title)))];
+    const short = titles.filter(t => lines.some(l => !l.colors.some(c => c.title === t)));
+    if (short.length) warn(`Color columns are missing on some BOM lines for: ${short.join(', ')}. Check this file by hand.`);
     if (total && lines.length !== total) warn(`BOM says ${total} lines but ${lines.length} were read.`);
     return { lines, total };
   }
@@ -468,15 +508,36 @@ const SpecParser = (() => {
     return { unit: unit || (/set/i.test(l.product) && /snap set/i.test(l.product) ? 'Set' : 'Pcs'), per: q || null };
   }
   const lineKey = (st, l) => `${st.code}|${l.no}|${l.code}`;
+  /* Material Code and Legacy Part # are single values. Anything else found in those cells belongs to the next column. */
+  const isLegacy = t => /^\d{1,3}(\.\d{1,5})?[A-Z]?$/.test(t);
+  function tidyCodes(style) {
+    for (const l of style.bom) {
+      const before = [l.code, l.legacy].join('|'), extra = [];
+      const c = str(l.code).split(/\s+/).filter(Boolean), g = str(l.legacy).split(/\s+/).filter(Boolean);
+      l.code = c.shift() || '';
+      const all = [...c, ...g], at = all.findIndex(isLegacy);
+      l.legacy = at < 0 ? '' : all.splice(at, 1)[0];
+      extra.push(...all);
+      if (!l.legacy && /^\d{1,3}\.\d{1,5}(\s|$)/.test(str(l.matdesc))) { const m = str(l.matdesc).split(/\s+/); l.legacy = m.shift(); l.matdesc = m.join(' '); }
+      if (extra.length) l.matdesc = [...extra, str(l.matdesc)].filter(Boolean).join(' ');
+      if ([l.code, l.legacy].join('|') !== before) style.warnings.push(`BOM line ${l.no}: Material Code / Legacy Part # was mixed with the next column. Read as "${l.code}" / "${l.legacy}" - please check the PDF (page ${l.page}).`);
+      if (!/^[A-Z]{0,4}-?\d+[A-Z]?$/i.test(l.code)) style.warnings.push(`BOM line ${l.no}: unusual Material Code "${l.code}" - please check the PDF (page ${l.page}).`);
+    }
+    return style;
+  }
+  const parse = (pages, file) => tidyCodes(SpecParser.parse(pages, file));
   const itemName = l => [l.product, l.matdesc].map(str).filter(Boolean).join(' ');
   // The tech pack has no "sub type" column, so it is read from the words of the product name. First match wins.
-  const SUB_TYPES = [['Thread', /^thread/], ['Poly Bag', /^poly ?bag/], ['Label', /label/], ['Hang Tag', /hang ?tag|feature tag|waist tag/], ['Sticker', /sticker/],
-    ['Tag Fastener', /fastener|tag tack/], ['Hanger', /^hanger/], ['Desiccant', /silica|desiccant/], ['Poly Bag', /poly ?bag/],
-    ['Zipper', /zipper|\bbaz\b|baz-/], ['Velcro', /velcro/], ['Elastic', /elastic/], ['Tape', /tape/], ['Snap', /snap/], ['Button', /button/],
-    ['Rivet', /rivet/], ['Washer', /washer/], ['Buckle', /buckle/], ['Slider', /slider/], ['Collar Stay', /collar stay/],
-    ['Quilting', /box quilt/], ['Insulation', /polyfil|insulation/], ['Stabilizer', /stabilizer|interlining/], ['Rib Knit', /rib knit/],
-    ['Corduroy', /corduroy/], ['Twill', /twill/], ['Taffeta', /taffeta/], ['Duck', /duck/]];
-  const subType = l => (SUB_TYPES.find(([, re]) => re.test(l.product.toLowerCase())) || [''])[0];
+  const SUB_TYPES = [['Thread', /^thread/], ['Polybag', /^poly ?bag/], ['Woven Label', /label.*(woven|damask)|(woven|damask).*label/], ['Hang Tag', /hang ?tag|feature tag|waist tag/],
+    ['Sticker', /sticker/], ['Label', /label/], ['Screen Print', /screen print/], ['Tag Fastener', /fastener|tag tack/], ['Hanger', /^hanger/], ['Desiccant', /silica|desiccant/],
+    ['Zipper Pull', /zipper pull/], ['Zipper', /zipper|\bbaz\b|baz-/], ['Hook & Loop', /velcro/], ['Seam Seal Tape', /seam seal/], ['Other', /stopper|toggle|eyelet|washer|tissue|plastic loop/],
+    ['Cording', /^cord\b/], ['Elastic', /elastic/], ['Webbing/ Ribbon', /woven tape|webbing|ribbon/], ['Tape', /tape/], ['Snap', /snap/], ['Button', /button/],
+    ['Rivet', /rivet/], ['Buckle', /buckle/], ['Slider / Rings', /slider/], ['Collar Stay', /collar stay/],
+    ['Quilt Pattern', /box quilt/], ['Non-Woven/ Interlining', /polyfil|insulation|stabilizer|interlining/], ['Knit', /rib knit|tricot/],
+    ['Woven', /duck|twill|taffeta|oxford|corduroy|^nylon/]];
+  const wordSubType = l => (SUB_TYPES.find(([, re]) => re.test(l.product.toLowerCase())) || [''])[0];
+  const cleanSub = t => str(t).replace(/-\s+/g, '-').replace(/\/(?=\S)/g, '/ ').replace(/\s+/g, ' ');
+  const subType = l => cleanSub(l.subtype) || wordSubType(l);
 
   function uniqueItems(styles) {
     const map = new Map(), warns = [];
@@ -490,13 +551,19 @@ const SpecParser = (() => {
       if (l.locations && !it.locations.includes(l.locations)) it.locations.push(l.locations);
       if (!it.supplier && !NOT_SUPPLIER.test(l.supplier.trim())) it.supplier = l.supplier.replace(/\d{4}\s*-\s*\d{4}|\(.*?\)/g, '').trim();
     }
+    // "Material Subtype" from the tech pack wins; an item from a pack without that column takes it from a pack that has it
+    for (const it of map.values()) { const u = it.uses.find(u => str(u.line.subtype)); if (u) it.subType = cleanSub(u.line.subtype); }
     return { items: [...map.values()], warns: [...new Set(warns)] };
   }
 
   function chartLength(st, line, size, group) {
-    const word = (line.locations.match(/[A-Za-z]+/) || [''])[0].toLowerCase();
+    const words = (line.locations.match(/[A-Za-z]+/g) || ['']).map(w => w.toLowerCase().replace(/s$/, ''));
     const zips = st.meas.poms.filter(p => /zipper.*length|length.*zipper/i.test(p.name));
-    let c = zips.filter(p => (p.name + ' ' + p.comment).toLowerCase().includes(word));
+    const find = w => zips.filter(p => new RegExp(`\\b${w}`).test((p.name + ' ' + p.comment).toLowerCase()));
+    const word = words[0];
+    let c = word ? find(word) : [];
+    if (!c.length && words.includes('front') && !words.includes('pocket')) c = find('front');     // e.g. "Center Front"
+
     if (!c.length && word === 'fly') c = zips.filter(p => /front zipper/i.test(p.name));
     const byInseam = new Map();
     for (const p of c) { const m = p.comment.match(/(\d{2})\s*["”]?\s*inseam/i); if (m) byInseam.set(m[1], p); }
@@ -556,13 +623,13 @@ const SpecParser = (() => {
     const U = uniqueItems(styles), M = matchOrders(styles, pos), warns = [...M.warns], rows = [];
     const chosen = U.items.filter(i => opt.keys.includes(i.key));
     for (const it of chosen) {
-      const before = rows.length;
+      const before = rows.length, missing = [];
       for (const u of it.uses) {
         const { style: st, line: l } = u, mine = M.matched.filter(p => p.style === st && colorFor(st, l, p));
         if (!mine.length) continue;
         const ov = (opt.cons || {})[u.key] || {}, d = defaults(l, ov.unit);
         const per = ov.per !== undefined && ov.per !== '' && ov.per !== null ? +ov.per : d.per;
-        if (!(per > 0)) { warns.push(`${st.code} item ${l.code} "${itemName(l)}" (BOM line ${l.no}): consumption not entered - NOT booked.`); continue; }
+        if (!(per > 0)) { missing.push(`${st.code} line ${l.no}`); continue; }
         const waste = ov.waste !== undefined && ov.waste !== '' ? +ov.waste : +opt.waste || 0;
         const agg = new Map();
         for (const p of mine) {
@@ -570,7 +637,12 @@ const SpecParser = (() => {
           let itemSize = '', note = [], lenSort = 0;
           if (u.kind === 'chart') {
             const len = p.sz.group === null ? null : chartLength(st, l, p.sz.size, p.sz.group);
-            if (len) { itemSize = len.text; lenSort = len.value; } else { itemSize = 'CHECK'; note.push('Length not found in measurement chart'); }
+            if (len) { itemSize = len.text; lenSort = len.value; }
+            else if (str(ov.length)) { itemSize = str(ov.length); lenSort = inches(itemSize) || parseFloat(itemSize) || 0; note.push('Length typed by user'); }
+            else {
+              itemSize = 'CHECK'; note.push('Length not found in measurement chart');
+              warns.push(`${st.code} item ${l.code} (${l.locations}): zipper length is not in the measurement chart. Booked as "CHECK" - type the length in step 2.`);
+            }
           } else if (u.kind === 'sized' || u.kind === 'cut') {
             itemSize = (l.measure.match(/@\s*(.+)$/) || [])[1] || '';
             lenSort = inches(itemSize) || 0;
@@ -595,7 +667,8 @@ const SpecParser = (() => {
           rows.push(a);
         }
       }
-      if (rows.length === before) warns.push(`Item ${it.code} "${it.name}": no booking rows (no matching PO quantity, color or consumption).`);
+      if (missing.length) warns.push(`NOT booked, consumption missing: ${it.code} ${it.name} (${missing.join(', ')}).`);
+      else if (rows.length === before) warns.push(`Item ${it.code} "${it.name}": no booking rows (no matching PO quantity, color or consumption).`);
     }
     const order = new Map(chosen.map((c, i) => [c.key, i]));
     rows.sort((a, b) => order.get(a._item) - order.get(b._item) || a['PO No'].localeCompare(b['PO No']) || a.Style.localeCompare(b.Style) ||
@@ -612,13 +685,11 @@ const SpecParser = (() => {
 
   /* Booking rows: the same item with the same item color and item size / length is booked together,
      across garment sizes, colorways, styles and POs. Required = sum of (garment qty x consumption).
-     opt: {roundPcs, roundLen, split:{itemKey:true -> keep style / colorway / garment size separate}} */
+     opt: {roundPcs, roundLen} */
   function combine(rows, opt) {
     const m = new Map(), uniq = a => [...new Set(a)];
     for (const r of rows) {
-      const split = (opt.split || {})[r._item];
-      const k = [r._item, nk(r['Item name']), nk(r['Item color']), r['Color ID'], r['Item size / length'], r.Unit, nk(r.Supplier),
-        ...(split ? [r['Colorway code'], r['Garment size']] : [])].join('|');
+      const k = [r._item, nk(r['Item name']), nk(r['Item color']), r['Color ID'], r['Item size / length'], r.Unit, nk(r.Supplier)].join('|');
       if (!m.has(k)) m.set(k, []);
       m.get(k).push(r);
     }
@@ -639,22 +710,14 @@ const SpecParser = (() => {
         'Styles': all('Style').join(', '), 'Garment colors': all('Garment color').join(', '),
         'Garment sizes': uniq([...g].sort((a, b) => a._sort - b._sort).map(r => r['Garment size'])).join(', '),
         'PO No': all('PO No').join(', '), 'Remarks': uniq([...g.flatMap(r => [...r._notes]), ...(all('Supplier ref').length > 1 ? ['Different supplier refs combined'] : [])]).join('; '),
-        _item: f._item, _len: f._len
+        _item: f._item, _len: f._len, _rows: g
       };
     }).sort((a, b) => items.indexOf(a._item) - items.indexOf(b._item) || a['Item color'].localeCompare(b['Item color']) || a._len - b._len ||
       a.Styles.localeCompare(b.Styles) || a['Garment colors'].localeCompare(b['Garment colors']));
   }
 
-  /* filters work on the detail rows, so quantities of combined rows are recalculated for what is shown */
-  const FILTERS = ['PO No', 'Style', 'Garment color', 'Garment size', 'Type', 'Sub type', 'Item code', 'Location', 'Item color', 'Item size / length', 'Supplier'];
-  function filterRows(rows, f, q) {
-    const text = str(q).toLowerCase();
-    return rows.filter(r => Object.entries(f || {}).every(([k, v]) => !v || String(r[k]) === v) &&
-      (!text || DETAIL_COLS.map(c => r[c]).join(' ').toLowerCase().includes(text)));
-  }
-
-  const COLS = ['Item code', 'Legacy Part #', 'Item name', 'Type', 'Sub type', 'Location', 'Supplier', 'Supplier ref', 'Item color', 'Color ID', 'Item size / length', 'GMT qty', 'Consumption / GMT', 'Required', 'Book qty', 'Unit', 'Styles', 'Garment colors', 'Garment sizes', 'PO No', 'Remarks'];
-  const DETAIL_COLS = ['PO No', 'Style', 'Style name', 'Garment color', 'Colorway code', 'Garment size', 'Item code', 'Legacy Part #', 'Item name', 'Type', 'Sub type', 'Location', 'BOM line', 'Supplier', 'Supplier ref', 'Item color', 'Color ID', 'Item size / length', 'GMT qty', 'Consumption', 'Wastage %', 'Required', 'Unit', 'Remarks'];
+  const COLS = ['PO No', 'Item code', 'Legacy Part #', 'Item name', 'Type', 'Sub type', 'Location', 'Styles', 'Garment colors', 'Garment sizes', 'Item color', 'Color ID', 'Item size / length', 'GMT qty', 'Consumption / GMT', 'Required', 'Book qty', 'Unit', 'Supplier', 'Supplier ref', 'Remarks'];
+  const DETAIL_COLS = ['PO No', 'Item code', 'Legacy Part #', 'Item name', 'Type', 'Sub type', 'Location', 'Style', 'Style name', 'Garment color', 'Colorway code', 'Garment size', 'BOM line', 'Item color', 'Color ID', 'Item size / length', 'GMT qty', 'Consumption', 'Wastage %', 'Required', 'Unit', 'Supplier', 'Supplier ref', 'Remarks'];
 
   /* ----- Excel export (self-contained .xlsx writer, no external library) ----- */
   const xesc = s => String(s).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -702,7 +765,7 @@ const SpecParser = (() => {
   // rows = detail rows to export (already filtered)
   function bookingSheets(rows, styles, pos, warns, opt, date, filterText) {
     const head = cols => cols.map(v => ({ v, s: 1 }));
-    const W = { 'Item name': 40, 'Location': 36, 'Style name': 22, 'Remarks': 28, 'Garment sizes': 40, 'Garment size': 13, 'Item color': 16, 'Item size / length': 14, 'Supplier': 16, 'Supplier ref': 15, 'Garment color': 14, 'Garment colors': 18, 'Styles': 14, 'Type': 14, 'Sub type': 12, 'Consumption / GMT': 18, 'PO No': 10 };
+    const W = { 'Item name': 52, 'Location': 60, 'Style name': 22, 'Remarks': 28, 'Garment sizes': 40, 'Garment size': 13, 'Item color': 16, 'Item size / length': 14, 'Supplier': 16, 'Supplier ref': 15, 'Garment color': 14, 'Garment colors': 18, 'Styles': 14, 'Type': 14, 'Sub type': 12, 'Consumption / GMT': 18, 'PO No': 10 };
     const width = c => W[c] || 10;
     const title = t => [[{ v: t, s: 5 }], [{ v: `Buyer: Berne   |   PO: ${pos.map(p => p.po).join(', ')}   |   Vendor: ${[...new Set(pos.map(p => p.vendor).filter(Boolean))].join(', ')}   |   Latest ship date: ${[...new Set(pos.map(p => p.shipDate).filter(Boolean))].join(', ')}   |   Created: ${date}`, s: 0 }], [{ v: filterText ? `Filtered: ${filterText}` : '', s: 0 }]];
     const body = (list, cols) => list.map(r => cols.map(c => ({ v: r[c], s: r.Remarks ? 3 : 2 })));
@@ -722,6 +785,6 @@ const SpecParser = (() => {
     ];
   }
 
-  const api = { parse: SpecParser.parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, combine, filterRows, itemName, subType, garmentQty, defaults, chartLength, bookingSheets, writeXlsx, COLS, DETAIL_COLS, FILTERS };
+  const api = { parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, combine, tidyCodes, itemName, subType, garmentQty, defaults, chartLength, bookingSheets, writeXlsx, COLS, DETAIL_COLS };
   if (typeof module !== 'undefined') module.exports = api; else root.Berne = api;
 })(typeof self !== 'undefined' ? self : this);
