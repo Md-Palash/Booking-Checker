@@ -1,0 +1,16 @@
+/* Shared styles for all buyers */
+:root{--bg:#f6f7f9;--card:#fff;--tx:#1b1f24;--mu:#667085;--bd:#d9dde3;--ac:#1f3864;--ok:#157f3b;--bad:#b42318}
+@media(prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1d2128;--tx:#e8eaee;--mu:#9aa3b2;--bd:#343b46;--ac:#7aa2f7;--ok:#4ade80;--bad:#f87171}.mm{background:#5a1f1c!important;color:#ffb4ab!important}.nt{background:#5a4a12!important;color:#fff!important}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 Arial,sans-serif;background:var(--bg);color:var(--tx)}
+main{max-width:1250px;margin:0 auto;padding:20px}h1{font-size:20px;margin:0 0 4px}.mu{color:var(--mu)}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+label{display:block;font-weight:bold;margin-bottom:4px}input[type=file]{width:100%}input[type=number],input[type=text]{padding:5px;width:90px}
+button,select{padding:8px 14px;border-radius:6px;border:1px solid var(--bd);background:var(--card);color:var(--tx);cursor:pointer}
+button.p{background:var(--ac);color:#fff;border-color:var(--ac)}button:disabled{opacity:.5}.tabs button{margin-right:6px}.tabs button.on{background:var(--ac);color:#fff}
+.chips span{display:inline-block;margin:0 8px 6px 0;padding:4px 10px;border-radius:14px;border:1px solid var(--bd)}
+.ok{color:var(--ok);font-weight:bold}.bad{color:var(--bad);font-weight:bold}.mm{background:#fde2e0;color:#b42318;font-weight:bold}.nt{background:#fff1b8}
+.wrap{overflow:auto;max-height:62vh}table{border-collapse:collapse;width:100%}th,td{border:1px solid var(--bd);padding:4px 8px;text-align:left;white-space:nowrap}
+th{position:sticky;top:0;background:var(--ac);color:#fff}td.n{text-align:right}td.w{white-space:normal;min-width:200px}#msg{margin:10px 0 0}
+.tot{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}.tot input{width:120px;text-align:right;font-weight:bold;padding:7px}
+#wn{border-color:#d9a400}#wn li{margin:2px 0}[hidden]{display:none!important}.buyer{margin:6px 0 12px}@media print{.noprint{display:none}}
