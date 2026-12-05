@@ -329,6 +329,9 @@
     document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   };
 
+  // shared with the Check booking screen (check-ui.js)
+  window.BerneUI = { el, grid, passes, sorted, closePop, clamp, withPdfLib, data: () => ({ styles, pos }) };
+
   // the Berne tables need more width than the Montbell page
   new MutationObserver(() => document.querySelector("main").classList.toggle("bnwide", !root.hidden)).observe(root, { attributes: true, attributeFilter: ["hidden"] });
 })();

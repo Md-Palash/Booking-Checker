@@ -422,6 +422,7 @@ const SpecParser = (() => {
 
   function findHeader(rows) {
     for (let r = 0; r < rows.length; r++) {
+      let best = null;
       for (const depth of [2, 1, 3]) {
         const width = Math.max(...rows.slice(r, r + depth).map(x => (x || []).length), 0), cols = {};
         for (let c = 0; c < width; c++) {
@@ -430,8 +431,9 @@ const SpecParser = (() => {
           const hit = PO_COLS.find(([k, re]) => !(k in cols) && re.test(text));
           if (hit) cols[hit[0]] = c;
         }
-        if ('desc' in cols && 'qty' in cols && 'size' in cols) return { r, depth, cols };
+        if ('desc' in cols && 'qty' in cols && 'size' in cols && (!best || Object.keys(cols).length > Object.keys(best.cols).length)) best = { r, depth, cols };
       }
+      if (best) return best;          // the header depth that explains the most columns
     }
     return null;
   }
@@ -739,8 +741,8 @@ const SpecParser = (() => {
     let p = 0; for (const b of all) { out.set(b, p); p += b.length; }
     return out;
   }
-  // styles: 0 normal, 1 header, 2 cell, 3 flagged, 4 subtotal, 5 title
-  const STYLES = '<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="4"><font><sz val="10"/><name val="Calibri"/></font><font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><b/><sz val="10"/><name val="Calibri"/></font><font><b/><sz val="14"/><name val="Calibri"/></font></fonts><fills count="5"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1F3864"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFE699"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFD9E2F3"/></patternFill></fill></fills><borders count="2"><border/><border><left style="thin"><color rgb="FFBFBFBF"/></left><right style="thin"><color rgb="FFBFBFBF"/></right><top style="thin"><color rgb="FFBFBFBF"/></top><bottom style="thin"><color rgb="FFBFBFBF"/></bottom></border></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="6"><xf/><xf fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf borderId="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf fillId="3" borderId="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf fontId="2" fillId="4" borderId="1" applyFont="1" applyFill="1" applyBorder="1"/><xf fontId="3" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
+  // styles: 0 normal, 1 header, 2 cell, 3 flagged, 4 subtotal, 5 title, 6 defect, 7 ok
+  const STYLES = '<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="4"><font><sz val="10"/><name val="Calibri"/></font><font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><b/><sz val="10"/><name val="Calibri"/></font><font><b/><sz val="14"/><name val="Calibri"/></font></fonts><fills count="7"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1F3864"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFE699"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFD9E2F3"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF8CBC7"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE2EFDA"/></patternFill></fill></fills><borders count="2"><border/><border><left style="thin"><color rgb="FFBFBFBF"/></left><right style="thin"><color rgb="FFBFBFBF"/></right><top style="thin"><color rgb="FFBFBFBF"/></top><bottom style="thin"><color rgb="FFBFBFBF"/></bottom></border></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="8"><xf/><xf fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf borderId="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf fillId="3" borderId="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf fontId="2" fillId="4" borderId="1" applyFont="1" applyFill="1" applyBorder="1"/><xf fontId="3" applyFont="1"/><xf fontId="2" fillId="5" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf fillId="6" borderId="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="top"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
   function sheetXml(sh) {
     const data = sh.rows.map((r, i) => `<row r="${i + 1}">` + r.map((c, j) => {
       const ref = colName(j) + (i + 1), s = c.s === undefined ? 2 : c.s;
@@ -785,6 +787,6 @@ const SpecParser = (() => {
     ];
   }
 
-  const api = { parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, combine, tidyCodes, itemName, subType, garmentQty, defaults, chartLength, bookingSheets, writeXlsx, COLS, DETAIL_COLS };
+  const api = { nk, normSize, colorFor, lineKind, inches, parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, combine, tidyCodes, itemName, subType, garmentQty, defaults, chartLength, bookingSheets, writeXlsx, COLS, DETAIL_COLS };
   if (typeof module !== 'undefined') module.exports = api; else root.Berne = api;
 })(typeof self !== 'undefined' ? self : this);
