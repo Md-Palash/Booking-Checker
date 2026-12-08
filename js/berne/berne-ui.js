@@ -363,7 +363,35 @@
   };
 
   // shared with the Check booking screen (check-ui.js)
-  window.BerneUI = { el, grid, passes, sorted, closePop, clamp, withPdfLib, data: () => ({ styles, pos }) };
+  /* drag and drop: drop files on a file box (also anywhere on the page edge of the box); files are added to the ones already chosen */
+  function dropZone(input) {
+    const box = input.closest("label") || input.parentElement, ok = (input.accept || "").toLowerCase().split(",").map(t => t.trim()).filter(Boolean);
+    const hint = el("span", { className: "mu", textContent: "or drag and drop here", style: "display:block;font-weight:400;font-size:11px;margin-top:2px" });
+    Object.assign(box.style, { border: "1.5px dashed #9aa3ad", borderRadius: "8px", padding: "8px 10px", transition: "background .12s,border-color .12s" });
+    box.append(hint);
+    const on = v => { box.style.background = v ? "rgba(80,140,255,.14)" : ""; box.style.borderColor = v ? "#3b82f6" : "#9aa3ad"; };
+    const add = files => {
+      const dt = new DataTransfer(), seen = new Set(), skipped = [];
+      for (const f of [...input.files, ...files]) {
+        const ext = "." + f.name.split(".").pop().toLowerCase();
+        if (ok.length && !ok.includes(ext)) { skipped.push(f.name); continue; }
+        const k = f.name + "|" + f.size + "|" + f.lastModified; if (seen.has(k)) continue; seen.add(k); dt.items.add(f);
+      }
+      input.files = dt.files; input.dispatchEvent(new Event("change", { bubbles: true }));
+      hint.textContent = skipped.length ? `Not accepted here: ${skipped.join(", ")} (needs ${ok.join(" / ")})` : "or drag and drop here";
+      hint.style.color = skipped.length ? "#c0392b" : "";
+    };
+    let depth = 0;
+    box.addEventListener("dragenter", e => { e.preventDefault(); depth++; on(true); });
+    box.addEventListener("dragover", e => { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = "copy"; });
+    box.addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; on(false); } });
+    box.addEventListener("drop", e => { e.preventDefault(); e.stopPropagation(); depth = 0; on(false); if (e.dataTransfer && e.dataTransfer.files.length) add([...e.dataTransfer.files]); });
+  }
+  // a file dropped beside the boxes must not make the browser open it
+  for (const t of ["dragover", "drop"]) window.addEventListener(t, e => { if (e.dataTransfer && [...e.dataTransfer.types || []].includes("Files")) e.preventDefault(); });
+  root.querySelectorAll('input[type="file"]').forEach(dropZone);
+
+  window.BerneUI = { dropZone, el, grid, passes, sorted, closePop, clamp, withPdfLib, data: () => ({ styles, pos }) };
 
   // the Berne tables need more width than the Montbell page
   new MutationObserver(() => document.querySelector("main").classList.toggle("bnwide", !root.hidden)).observe(root, { attributes: true, attributeFilter: ["hidden"] });

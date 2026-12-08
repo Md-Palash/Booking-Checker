@@ -40,6 +40,7 @@
     </div>
   </div>`;
   root.append(tabs, make, page);
+  page.querySelectorAll('input[type="file"]').forEach(U.dropZone);
   const mode = n => { make.hidden = n !== 1; page.hidden = n !== 2; $("bkt1").className = n === 1 ? "on" : ""; $("bkt2").className = n === 2 ? "on" : ""; U.closePop(); };
   $("bkt1").onclick = () => mode(1); $("bkt2").onclick = () => mode(2);
 

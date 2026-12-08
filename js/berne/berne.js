@@ -537,6 +537,8 @@ const SpecParser = (() => {
     ['Rivet', /rivet/], ['Buckle', /buckle/], ['Slider / Rings', /slider/], ['Collar Stay', /collar stay/],
     ['Quilt Pattern', /box quilt/], ['Non-Woven/ Interlining', /polyfil|insulation|stabilizer|interlining/], ['Knit', /rib knit|tricot/],
     ['Woven', /duck|twill|taffeta|oxford|corduroy|^nylon/]];
+  // labels whose wording / measurement changes with the garment size are booked size wise
+  const bySize = l => /neck label/i.test(l.product);
   const wordSubType = l => (SUB_TYPES.find(([, re]) => re.test(l.product.toLowerCase())) || [''])[0];
   const cleanSub = t => str(t).replace(/-\s+/g, '-').replace(/\/(?=\S)/g, '/ ').replace(/\s+/g, ' ');
   const subType = l => cleanSub(l.subtype) || wordSubType(l);
@@ -698,7 +700,7 @@ const SpecParser = (() => {
           } else if (u.kind === 'cut') {
             itemSize = (l.measure.match(/@\s*(.+)$/) || [])[1] || '';
             lenSort = inches(itemSize) || 0;
-          }
+          } else if (bySize(l)) { itemSize = p.sz.label; lenSort = p.sz.sort; }
           if (!p.sz.listed) note.push(`${p.sz.label}: size not in tech pack size list`);
           const ref = (cw.color.match(/\(\s*([A-Z0-9]{8,})\s*\)/) || [])[1] || '';
           const color = cw.color.replace(/\(\s*[A-Z0-9]{8,}\s*\)/, '').trim();
@@ -838,6 +840,6 @@ const SpecParser = (() => {
     ];
   }
 
-  const api = { nk, normSize, colorFor, lineKind, inches, parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, combine, tidyCodes, itemName, subType, garmentQty, defaults, chartLength, zipSizes, lengthFor, parseLen, fmtIn, bookingSheets, writeXlsx, COLS, DETAIL_COLS };
+  const api = { nk, normSize, colorFor, lineKind, inches, parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, combine, tidyCodes, itemName, subType, garmentQty, defaults, bySize, chartLength, zipSizes, lengthFor, parseLen, fmtIn, bookingSheets, writeXlsx, COLS, DETAIL_COLS };
   if (typeof module !== 'undefined') module.exports = api; else root.Berne = api;
 })(typeof self !== 'undefined' ? self : this);

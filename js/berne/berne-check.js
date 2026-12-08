@@ -1,7 +1,7 @@
 /* Berne booking checker: ERP booking (Excel) x tech packs x PO x consumption file. Needs berne.js. */
 (function (root) {
   const B = typeof module !== 'undefined' ? require('./berne.js') : root.Berne;
-  const { nk, normSize, colorFor, lineKind, inches, itemName, chartLength, matchOrders, zipSizes, lengthFor, parseLen, fmtIn } = B;
+  const { nk, normSize, colorFor, lineKind, inches, itemName, chartLength, matchOrders, bySize, zipSizes, lengthFor, parseLen, fmtIn } = B;
   const str = v => String(v == null ? '' : v).replace(/ /g, ' ').replace(/\s+/g, ' ').trim();
   const num = v => { const t = str(v).replace(/,/g, ''); return /^-?\d+(\.\d+)?$/.test(t) ? +t : null; };
   const r2 = n => Math.round(n * 100) / 100;
@@ -358,6 +358,7 @@
         const required = list => known ? sum(items, i => i.fixed !== undefined ? i.fixed : sum(list, p => p.qty) * i.per * wasteOf(i)) : null;
         const isZip = lines.length && lines.every(x => ['chart', 'sized'].includes(lineKind(x.l)));
 
+        const isNeck = !isZip && known && lines.length && lines.every(x => bySize(x.l));
         // split by zipper length where the lengths can be worked out
         let buckets = null;
         if (isZip && known) {
@@ -435,6 +436,26 @@
           }
           for (const p of left) {
             const row = emit([p], 0, 0, '', [['DEFECT', `Length "${p.bl.size}" is not needed by any garment size on the PO (needed: ${[...buckets.keys()].sort((a, b) => a - b).join(', ')})`]]);
+            row._f = row._f.filter(f => !/^Excess|^GMT qty/.test(f.text)); row['Difference %'] = '';
+          }
+        } else if (isNeck) {
+          // neck labels are booked size wise: one booking row per garment size
+          const bySz = new Map();
+          for (const p of mine) { const k = p.sz.label; if (!bySz.has(k)) bySz.set(k, { sz: p.sz, list: [] }); bySz.get(k).list.push(p); }
+          const keys = b => [nk(b.sz.label), nk(b.sz.label.replace(/ Regular$/, '')), nk(b.sz.size + (b.sz.group || ''))];
+          const left = new Set(parts), plain = [...bySz.values()];
+          const take = new Map([...bySz.keys()].map(k => [k, []]));
+          for (const p of parts) {
+            const t = nk(p.bl.size), hit = plain.find(b => keys(b).includes(t)) || (plain.filter(b => nk(b.sz.size) === t).length === 1 ? plain.find(b => nk(b.sz.size) === t) : null);
+            if (hit) { take.get(hit.sz.label).push(p); left.delete(p); }
+          }
+          for (const b of [...bySz.values()].sort((a, c) => a.sz.sort - c.sz.sort)) {
+            const plist = take.get(b.sz.label), row = emit(plist, required(b.list), sum(b.list, p => p.qty), b.sz.label);
+            row['Item size'] = row['Item size'] || b.sz.label;
+            if (!plist.length) flag(row, 'DEFECT', `Neck label for garment size ${b.sz.label} is not booked (${sum(b.list, p => p.qty)} pcs)`);
+          }
+          for (const p of left) {
+            const row = emit([p], 0, 0, '', [['CHECK', `Neck label size "${p.bl.size}" does not match any garment size on the PO (sizes: ${[...bySz.keys()].join(', ')}) - neck labels must be booked size wise`]]);
             row._f = row._f.filter(f => !/^Excess|^GMT qty/.test(f.text)); row['Difference %'] = '';
           }
         } else if (isZip) {
