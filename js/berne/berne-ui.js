@@ -194,7 +194,7 @@
 
   /* ---- 1. items ---- */
   const supOf = i => supplier[i.key] ?? i.supplier, subOf = i => subType[i.key] ?? i.subType;
-  const perText = u => { const c = cons[u.key] || {}, d = Berne.defaults(u.line, c.unit), per = c.per || d.per; return per ? `${per} ${d.unit}${u.kind === "chart" ? " (length by size)" : u.kind === "sized" || u.kind === "cut" ? ` (${u.line.measure.replace(/^.*?\s(?=\d+\s*@)/, "")})` : ""}` : "to enter"; };
+  const perText = u => { const c = cons[u.key] || {}, d = Berne.defaults(u.line, c.unit), per = c.per || d.per; return (per || Object.values(c.colors || {}).some(v => v && v.per)) ? `${per || "by color"} ${d.unit}${Object.keys(c.colors || {}).length ? " (+ by color)" : ""}${u.kind === "chart" ? " (length by size)" : u.kind === "sized" || u.kind === "cut" ? ` (${u.line.measure.replace(/^.*?\s(?=\d+\s*@)/, "")})` : ""}` : "to enter"; };
   function editor(item, map, def, label, list) {
     const e = el("input", { type: "text", value: map[item.key] ?? def });
     e.setAttribute("aria-label", `${label} ${item.code}`); if (list) e.setAttribute("list", list);
@@ -255,6 +255,40 @@
     document.body.appendChild(box); pop = box;
   }
 
+  const usedMine = (u, matched) => (matched || []).filter(p => Berne.isUsed(u, [p]));
+  const colorSet = r => { const o = r.c.colors || {}; return Object.values(o).filter(v => v && (v.per || v.waste || v.supplier)).length; };
+  /* consumption, wastage and supplier by item color: fabric from another mill has another cuttable width */
+  function colorsDialog(r, matched) {
+    closePop();
+    const mine = usedMine(r.u, matched), crs = Berne.colorRows(r.u.style, r.u.line, mine), unit = Berne.defaults(r.u.line, r.c.unit).unit;
+    const ov = () => (r.c.colors = r.c.colors || {});
+    const baseSup = r.i.supplier ? (supplier[r.i.key] ?? r.i.supplier) : (supplier[r.i.key] ?? ""), basePer = r.c.per ?? r.d.per ?? "";
+    const tidy = k => { const v = ov()[k]; if (v && !v.per && !v.waste && !v.supplier) delete ov()[k]; if (!Object.keys(ov()).length) delete r.c.colors; };
+    const rows = crs.map(cr => {
+      const cur = () => (r.c.colors || {})[cr.key] || {};
+      const mk = (field, type, ph) => { const e = el("input", { type, value: cur()[field] ?? "", placeholder: ph }); if (type === "number") { e.min = "0"; e.step = "any"; }
+        e.setAttribute("aria-label", `${field} ${cr.color}`);
+        e.onchange = () => { const v = e.value.trim(); if (v) (ov()[cr.key] = ov()[cr.key] || {})[field] = v; else if (ov()[cr.key]) delete ov()[cr.key][field]; tidy(cr.key); paint(); }; return e; };
+      const per = mk("per", "number", basePer === "" ? "type" : `${basePer} (all colors)`), waste = mk("waste", "number", r.c.waste ?? ($("bnw").value || "0")), sup = mk("supplier", "text", baseSup || "supplier"), st = el("td");
+      sup.setAttribute("list", "bnsups");
+      const paint = () => { per.className = per.value || basePer !== "" ? "" : "nt"; st.textContent = !per.value && basePer === "" ? "MISSING" : Object.keys(cur()).length ? "changed" : "all colors value"; };
+      paint();
+      return { cr, per, waste, sup, tr: el("tr", null, el("td", { textContent: cr.color + (cr.ref ? ` (${cr.ref})` : "") }), el("td", { textContent: [...cr.garments].join(", ") }), el("td", { textContent: String(cr.qty) }), el("td", null, per), el("td", null, waste), el("td", null, sup), st) };
+    });
+    const fillIn = (ph, field) => { const e = el("input", { type: field === "supplier" ? "text" : "number", placeholder: ph }); if (field !== "supplier") { e.min = "0"; e.step = "any"; } if (field === "supplier") e.setAttribute("list", "bnsups");
+      return el("span", null, e, el("button", { type: "button", textContent: "Fill all", onclick: () => { if (!e.value.trim()) return; rows.forEach(x => { x[field === "per" ? "per" : field === "waste" ? "waste" : "sup"].value = e.value.trim(); x[field === "per" ? "per" : field === "waste" ? "waste" : "sup"].onchange(); }); } })); };
+    const dl = el("datalist", { id: "bnsups" }, ...[...new Set(items.map(i => supplier[i.key] ?? i.supplier).filter(Boolean))].map(v => el("option", { value: v })));
+    const box = el("div", { className: "pop lenpop", role: "dialog" }, dl,
+      el("h3", { textContent: `By item color - ${r.u.style.code} ${r.i.code}` }),
+      el("p", { textContent: `${r.i.name}. Type consumption (${unit} per garment), wastage % or supplier only for the colors that differ; empty boxes use the value of the line (consumption ${basePer === "" ? "not set" : basePer}, supplier ${baseSup || "from the item list"}). Each supplier is booked separately.` }),
+      el("div", { className: "lenfill" }, fillIn("consumption for all", "per"), fillIn("wastage % for all", "waste"), fillIn("supplier for all", "supplier"),
+        el("button", { type: "button", textContent: "Back to line value", onclick: () => { delete r.c.colors; rows.forEach(x => { x.per.value = x.waste.value = x.sup.value = ""; x.per.onchange(); }); } })),
+      el("table", null, el("thead", null, el("tr", null, ...["Item color", "Garment colors", "Garments", `Consumption (${unit})`, "Wastage %", "Supplier", ""].map(t => el("th", { textContent: t })))), el("tbody", null, ...rows.map(x => x.tr))),
+      el("div", { className: "lenfill" }, el("button", { type: "button", textContent: "Done", onclick: () => { closePop(); store.set(); stale(); showCons(); } })));
+    Object.assign(box.style, { position: 'fixed', left: '50%', top: '8vh', transform: 'translateX(-50%)', maxHeight: '80vh', overflow: 'auto', width: 'min(860px,96vw)', background: 'var(--bg,#fff)', color: 'inherit', border: '1px solid #999', borderRadius: '8px', padding: '14px', boxShadow: '0 8px 30px rgba(0,0,0,.3)', zIndex: 50 });
+    document.body.appendChild(box); pop = box;
+  }
+
   /* ---- 2. consumption ---- */
   function showCons() {
     const matched = pos.length ? Berne.matchOrders(styles, pos).matched : null;
@@ -283,9 +317,15 @@
       } }),
       col("Per garment", 115, per, { vals: r => one(per(r) === "" ? "(Missing)" : per(r)), cell: r => {
         const e = el("input", { type: "number", min: "0", step: "any", value: per(r) });
-        const paint = () => e.className = e.value ? "" : "nt";
+        const covered = () => { const crs = Berne.colorRows(r.u.style, r.u.line, usedMine(r.u, matched)); return crs.length && crs.every(c => ((r.c.colors || {})[c.key] || {}).per); };
+        const paint = () => e.className = e.value || covered() ? "" : "nt";
         e.onchange = () => { if (e.value === "" || +e.value === Berne.defaults(r.u.line, r.c.unit).per) delete r.c.per; else r.c.per = e.value; paint(); store.set(); stale(); };
         paint(); e.setAttribute("aria-label", `Consumption ${r.u.style.code} ${r.i.code}`); return e;
+      } }),
+      col("By color", 110, r => r.u.kind === "input" ? (colorSet(r) ? `${colorSet(r)} set` : "-") : "", { cell: r => {
+        if (r.u.kind !== "input") return "";
+        const b = el("button", { type: "button", className: "ghost", textContent: colorSet(r) ? `By color: ${colorSet(r)} set` : "By color" });
+        b.onclick = () => colorsDialog(r, matched); return b;
       } }),
       col("Unit", 90, r => r.d.unit, { cell: r => {
         const units = r.u.kind === "cut" ? ["Mtr", "Yd"] : r.u.kind === "input" ? (/thread/i.test(r.u.line.product) ? ["Mtr", "Yd", "Cone"] : ["Yd", "Mtr", "Kg"]) : [r.d.unit];

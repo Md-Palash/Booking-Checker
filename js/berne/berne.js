@@ -537,6 +537,17 @@ const SpecParser = (() => {
     ['Rivet', /rivet/], ['Buckle', /buckle/], ['Slider / Rings', /slider/], ['Collar Stay', /collar stay/],
     ['Quilt Pattern', /box quilt/], ['Non-Woven/ Interlining', /polyfil|insulation|stabilizer|interlining/], ['Knit', /rib knit|tricot/],
     ['Woven', /duck|twill|taffeta|oxford|corduroy|^nylon/]];
+  /* Item colors of one BOM line among the PO colorways: each can have its own consumption, wastage and supplier
+     (fabric from another mill has another cuttable width). Key = the item color text of the BOM line. */
+  function colorRows(st, l, mine) {
+    const rows = new Map();
+    for (const p of mine) {
+      const cw = colorFor(st, l, p), key = nk(cw.color);
+      if (!rows.has(key)) rows.set(key, { key, color: cw.color.replace(/\(\s*[A-Z0-9]{8,}\s*\)/, '').trim() || '(no item color)', ref: (cw.color.match(/\(\s*([A-Z0-9]{8,})\s*\)/) || [])[1] || '', garments: new Set(), qty: 0 });
+      const r = rows.get(key); r.garments.add(cw.title); r.qty += p.qty;
+    }
+    return [...rows.values()].sort((a, b) => a.color.localeCompare(b.color));
+  }
   // labels whose wording / measurement changes with the garment size are booked size wise
   const bySize = l => /neck label/i.test(l.product);
   const wordSubType = l => (SUB_TYPES.find(([, re]) => re.test(l.product.toLowerCase())) || [''])[0];
@@ -684,9 +695,14 @@ const SpecParser = (() => {
         const { style: st, line: l } = u, mine = M.matched.filter(p => p.style === st && colorFor(st, l, p));
         if (!mine.length) continue;
         const ov = (opt.cons || {})[u.key] || {}, d = defaults(l, ov.unit);
-        const per = ov.per !== undefined && ov.per !== '' && ov.per !== null ? +ov.per : d.per;
-        if (!(per > 0)) { missing.push(`${st.code} line ${l.no}`); continue; }
-        const waste = ov.waste !== undefined && ov.waste !== '' ? +ov.waste : +opt.waste || 0;
+        const has = v => v !== undefined && v !== '' && v !== null && !isNaN(+v);
+        const basePer = has(ov.per) ? +ov.per : d.per, baseWaste = has(ov.waste) ? +ov.waste : +opt.waste || 0;
+        const colOv = p => (ov.colors || {})[nk(colorFor(st, l, p).color)] || {};
+        const perOf = p => has(colOv(p).per) ? +colOv(p).per : basePer, wasteOf = p => has(colOv(p).waste) ? +colOv(p).waste : baseWaste;
+        const noPer = mine.filter(p => !(perOf(p) > 0));
+        if (noPer.length === mine.length) { missing.push(`${st.code} line ${l.no}`); continue; }
+        if (noPer.length) warns.push(`${st.code} item ${l.code} (${l.locations}): consumption missing for color ${[...new Set(noPer.map(p => colorFor(st, l, p).color.replace(/\(\s*[A-Z0-9]{8,}\s*\)/, '').trim()))].join(', ')} - not booked. Type it under "By color" in step 2.`);
+        const mineAll = mine; mine.splice(0, mine.length, ...mineAll.filter(p => perOf(p) > 0));
         const agg = new Map(), zs = u.kind === 'chart' || u.kind === 'sized' ? zipSizes(st, l, mine) : null, noLen = new Set();
         for (const p of mine) {
           const cw = colorFor(st, l, p);
@@ -705,12 +721,13 @@ const SpecParser = (() => {
           const ref = (cw.color.match(/\(\s*([A-Z0-9]{8,})\s*\)/) || [])[1] || '';
           const color = cw.color.replace(/\(\s*[A-Z0-9]{8,}\s*\)/, '').trim();
           if (!color) note.push('Item color missing in BOM');
-          const k = [p.po, p.token, p.sz.label, itemSize].join('|');
+          const per = perOf(p), waste = wasteOf(p), sup = has(colOv(p).supplier) || str(colOv(p).supplier) ? str(colOv(p).supplier) : (opt.supplier || {})[it.key] ?? it.supplier;
+          const k = [p.po, p.token, p.sz.label, itemSize, per, waste, sup].join('|');
           let a = agg.get(k);
           if (!a) agg.set(k, a = {
             'PO No': p.po, 'Style': st.code, 'Style name': st.name, 'Garment color': cw.title, 'Colorway code': p.token, 'Garment size': p.sz.label,
             'Item code': l.code, 'Legacy Part #': l.legacy, 'Item name': itemName(l), 'Type': l.category, 'Sub type': (opt.subType || {})[it.key] ?? it.subType,
-            'Location': l.locations, 'BOM line': l.no, 'Supplier': (opt.supplier || {})[it.key] ?? it.supplier, 'Supplier ref': ref, 'Item color': color, 'Color ID': cw.id,
+            'Location': l.locations, 'BOM line': l.no, 'Supplier': sup, 'Supplier ref': ref, 'Item color': color, 'Color ID': cw.id,
             'Item size / length': itemSize, 'GMT qty': 0, 'Consumption': per, 'Wastage %': waste, 'Unit': d.unit,
             _item: it.key, _use: u.key, _notes: new Set(), _sort: p.sz.sort, _len: lenSort, _qty: new Map()
           });
@@ -718,7 +735,7 @@ const SpecParser = (() => {
         }
         if (noLen.size) warns.push(`${st.code} item ${l.code} (${l.locations}): zipper length missing for ${[...noLen].join(', ')}. Booked as "CHECK" - type the lengths in step 2.`);
         for (const a of agg.values()) {
-          a['Required'] = r4(a['GMT qty'] * per * (1 + waste / 100)); a['Remarks'] = [...a._notes].join('; ');
+          a['Required'] = r4(a['GMT qty'] * a.Consumption * (1 + a['Wastage %'] / 100)); a['Remarks'] = [...a._notes].join('; ');
           rows.push(a);
         }
       }
@@ -840,6 +857,6 @@ const SpecParser = (() => {
     ];
   }
 
-  const api = { nk, normSize, colorFor, lineKind, inches, parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, combine, tidyCodes, itemName, subType, garmentQty, defaults, bySize, chartLength, zipSizes, lengthFor, parseLen, fmtIn, bookingSheets, writeXlsx, COLS, DETAIL_COLS };
+  const api = { nk, normSize, colorFor, lineKind, inches, parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, combine, tidyCodes, itemName, subType, garmentQty, defaults, bySize, colorRows, chartLength, zipSizes, lengthFor, parseLen, fmtIn, bookingSheets, writeXlsx, COLS, DETAIL_COLS };
   if (typeof module !== 'undefined') module.exports = api; else root.Berne = api;
 })(typeof self !== 'undefined' ? self : this);
