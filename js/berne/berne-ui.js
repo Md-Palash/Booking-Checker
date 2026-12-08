@@ -256,36 +256,38 @@
   }
 
   const usedMine = (u, matched) => (matched || []).filter(p => Berne.isUsed(u, [p]));
-  const colorSet = r => { const o = r.c.colors || {}; return Object.values(o).filter(v => v && (v.per || v.waste || v.supplier)).length; };
-  /* consumption, wastage and supplier by item color: fabric from another mill has another cuttable width */
+  const colorSet = r => r.i.uses.reduce((n, u) => n + Object.values((cons[u.key] || {}).colors || {}).filter(v => v && (v.per || v.waste || v.supplier)).length, 0);
+  /* consumption, wastage and supplier by item color: fabric from another mill has another cuttable width.
+     Lists every color of the item (all BOM lines and styles), so the user sees which color is which. */
   function colorsDialog(r, matched) {
     closePop();
-    const mine = usedMine(r.u, matched), crs = Berne.colorRows(r.u.style, r.u.line, mine), unit = Berne.defaults(r.u.line, r.c.unit).unit;
-    const ov = () => (r.c.colors = r.c.colors || {});
-    const baseSup = r.i.supplier ? (supplier[r.i.key] ?? r.i.supplier) : (supplier[r.i.key] ?? ""), basePer = r.c.per ?? r.d.per ?? "";
-    const tidy = k => { const v = ov()[k]; if (v && !v.per && !v.waste && !v.supplier) delete ov()[k]; if (!Object.keys(ov()).length) delete r.c.colors; };
-    const rows = crs.map(cr => {
-      const cur = () => (r.c.colors || {})[cr.key] || {};
+    const baseSup = supplier[r.i.key] ?? r.i.supplier ?? "", list = [];
+    for (const u of r.i.uses) {
+      if (!selected.has(r.i.key)) continue;
+      const mine = usedMine(u, matched);
+      for (const cr of Berne.colorRows(u.style, u.line, mine)) list.push({ u, cr, c: cons[u.key] = cons[u.key] || {}, d: Berne.defaults(u.line, (cons[u.key] || {}).unit) });
+    }
+    list.sort((a, b) => a.cr.color.localeCompare(b.cr.color) || a.u.style.code.localeCompare(b.u.style.code) || a.u.line.no - b.u.line.no);
+    const unit = list.length ? list[0].d.unit : "";
+    const rows = list.map(x => {
+      const ov = () => (x.c.colors = x.c.colors || {}), cur = () => (x.c.colors || {})[x.cr.key] || {}, basePer = x.c.per ?? x.d.per ?? "";
+      const tidy = () => { const v = ov()[x.cr.key]; if (v && !v.per && !v.waste && !v.supplier) delete ov()[x.cr.key]; if (!Object.keys(ov()).length) delete x.c.colors; };
       const mk = (field, type, ph) => { const e = el("input", { type, value: cur()[field] ?? "", placeholder: ph }); if (type === "number") { e.min = "0"; e.step = "any"; }
-        e.setAttribute("aria-label", `${field} ${cr.color}`);
-        e.onchange = () => { const v = e.value.trim(); if (v) (ov()[cr.key] = ov()[cr.key] || {})[field] = v; else if (ov()[cr.key]) delete ov()[cr.key][field]; tidy(cr.key); paint(); }; return e; };
-      const per = mk("per", "number", basePer === "" ? "type" : `${basePer} (all colors)`), waste = mk("waste", "number", r.c.waste ?? ($("bnw").value || "0")), sup = mk("supplier", "text", baseSup || "supplier"), st = el("td");
+        e.setAttribute("aria-label", `${field} ${x.u.style.code} ${x.u.line.no} ${x.cr.color}`);
+        e.onchange = () => { const v = e.value.trim(); if (v) (ov()[x.cr.key] = ov()[x.cr.key] || {})[field] = v; else if (ov()[x.cr.key]) delete ov()[x.cr.key][field]; tidy(); paint(); }; return e; };
+      const per = mk("per", "number", basePer === "" ? "type" : `${basePer}`), waste = mk("waste", "number", x.c.waste ?? ($("bnw").value || "0")), sup = mk("supplier", "text", baseSup || "supplier"), st = el("td");
       sup.setAttribute("list", "bnsups");
-      const paint = () => { per.className = per.value || basePer !== "" ? "" : "nt"; st.textContent = !per.value && basePer === "" ? "MISSING" : Object.keys(cur()).length ? "changed" : "all colors value"; };
+      const paint = () => { per.className = per.value || basePer !== "" ? "" : "nt"; st.textContent = !per.value && basePer === "" ? "MISSING" : per.value ? "typed" : "per garment value"; };
       paint();
-      return { cr, per, waste, sup, tr: el("tr", null, el("td", { textContent: cr.color + (cr.ref ? ` (${cr.ref})` : "") }), el("td", { textContent: [...cr.garments].join(", ") }), el("td", { textContent: String(cr.qty) }), el("td", null, per), el("td", null, waste), el("td", null, sup), st) };
+      return el("tr", null, el("td", { textContent: x.cr.color + (x.cr.ref ? ` (${x.cr.ref})` : "") }), el("td", { textContent: [...x.cr.garments].join(", ") }), el("td", { textContent: x.u.style.code }), el("td", { textContent: String(x.u.line.no) }), el("td", { textContent: String(x.cr.qty) }), el("td", null, per), el("td", null, waste), el("td", null, sup), st);
     });
-    const fillIn = (ph, field) => { const e = el("input", { type: field === "supplier" ? "text" : "number", placeholder: ph }); if (field !== "supplier") { e.min = "0"; e.step = "any"; } if (field === "supplier") e.setAttribute("list", "bnsups");
-      return el("span", null, e, el("button", { type: "button", textContent: "Fill all", onclick: () => { if (!e.value.trim()) return; rows.forEach(x => { x[field === "per" ? "per" : field === "waste" ? "waste" : "sup"].value = e.value.trim(); x[field === "per" ? "per" : field === "waste" ? "waste" : "sup"].onchange(); }); } })); };
     const dl = el("datalist", { id: "bnsups" }, ...[...new Set(items.map(i => supplier[i.key] ?? i.supplier).filter(Boolean))].map(v => el("option", { value: v })));
     const box = el("div", { className: "pop lenpop", role: "dialog" }, dl,
-      el("h3", { textContent: `By item color - ${r.u.style.code} ${r.i.code}` }),
-      el("p", { textContent: `${r.i.name}. Type consumption (${unit} per garment), wastage % or supplier only for the colors that differ; empty boxes use the value of the line (consumption ${basePer === "" ? "not set" : basePer}, supplier ${baseSup || "from the item list"}). Each supplier is booked separately.` }),
-      el("div", { className: "lenfill" }, fillIn("consumption for all", "per"), fillIn("wastage % for all", "waste"), fillIn("supplier for all", "supplier"),
-        el("button", { type: "button", textContent: "Back to line value", onclick: () => { delete r.c.colors; rows.forEach(x => { x.per.value = x.waste.value = x.sup.value = ""; x.per.onchange(); }); } })),
-      el("table", null, el("thead", null, el("tr", null, ...["Item color", "Garment colors", "Garments", `Consumption (${unit})`, "Wastage %", "Supplier", ""].map(t => el("th", { textContent: t })))), el("tbody", null, ...rows.map(x => x.tr))),
+      el("h3", { textContent: `By item color - ${r.i.code}` }),
+      el("p", { textContent: `${r.i.name}. Type consumption (${unit} per garment), wastage % or supplier for each color. A box left empty uses the "Per garment" value of that BOM line (shown in grey), so fill only what differs. Each supplier is booked separately.` }),
+      el("table", null, el("thead", null, el("tr", null, ...["Item color", "Garment colors", "Style", "BOM line", "Garments", `Consumption (${unit})`, "Wastage %", "Supplier", ""].map(t => el("th", { textContent: t })))), el("tbody", null, ...rows)),
       el("div", { className: "lenfill" }, el("button", { type: "button", textContent: "Done", onclick: () => { closePop(); store.set(); stale(); showCons(); } })));
-    Object.assign(box.style, { position: 'fixed', left: '50%', top: '8vh', transform: 'translateX(-50%)', maxHeight: '80vh', overflow: 'auto', width: 'min(860px,96vw)', background: 'var(--bg,#fff)', color: 'inherit', border: '1px solid #999', borderRadius: '8px', padding: '14px', boxShadow: '0 8px 30px rgba(0,0,0,.3)', zIndex: 50 });
+    Object.assign(box.style, { position: 'fixed', left: '50%', top: '8vh', transform: 'translateX(-50%)', maxHeight: '80vh', overflow: 'auto', width: 'min(980px,96vw)', background: 'var(--bg,#fff)', color: 'inherit', border: '1px solid #999', borderRadius: '8px', padding: '14px', boxShadow: '0 8px 30px rgba(0,0,0,.3)', zIndex: 50 });
     document.body.appendChild(box); pop = box;
   }
 
