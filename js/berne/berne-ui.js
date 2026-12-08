@@ -226,6 +226,35 @@
     if (!result) root.querySelector('[data-step="3"]').disabled = true;
   }
 
+  /* zipper lengths by size: tech pack length, with the actual length typed where it differs or is missing */
+  function lengthsDialog(r, zs, text) {
+    closePop();
+    const ov = () => (r.c.lengths = r.c.lengths || {});
+    const rows = zs.rows.map(z => {
+      const e = el("input", { type: "text", value: (r.c.lengths || {})[z.key] || "", placeholder: z.tech ? "same as tech pack" : "type length" });
+      e.setAttribute("aria-label", `Length ${z.label}`);
+      e.onchange = () => { if (e.value.trim()) ov()[z.key] = e.value.trim(); else delete ov()[z.key]; if (!Object.keys(ov()).length) delete r.c.lengths; paint(); };
+      const st = el("td"), paint = () => {
+        const v = Berne.parseLen(e.value), bad = e.value.trim() && v === null;
+        e.className = bad || (!z.tech && v === null && Berne.parseLen(r.c.length) === null) ? "nt" : "";
+        st.textContent = bad ? "not a length" : v !== null ? (z.tech && Math.abs(z.tech.value - v) < 1e-9 ? "same as tech pack" : "changed") : z.tech ? "tech pack" : Berne.parseLen(r.c.length) !== null ? "single length" : "MISSING";
+      };
+      paint();
+      return { z, e, tr: el("tr", null, el("td", { textContent: z.label }), el("td", { textContent: String(z.qty) }), el("td", { textContent: z.tech ? z.tech.text : "not found" }), el("td", null, e), st) };
+    });
+    const all = el("input", { type: "text", placeholder: "length for all sizes" });
+    const fill = el("button", { type: "button", textContent: "Fill all", onclick: () => { if (!all.value.trim()) return; rows.forEach(x => { x.e.value = all.value.trim(); x.e.onchange(); }); } });
+    const reset = el("button", { type: "button", textContent: "Back to tech pack", onclick: () => rows.forEach(x => { x.e.value = ""; x.e.onchange(); }) });
+    const box = el("div", { className: "pop lenpop", role: "dialog" },
+      el("h3", { textContent: `Zipper length by size - ${r.u.style.code} ${r.i.code}` }),
+      el("p", { textContent: `${r.u.line.locations} (${text}). Type the actual length only where it is missing or differs from the tech pack; waist x inseam sizes share one length per waist when the tech pack does.` }),
+      el("div", { className: "lenfill" }, all, fill, reset),
+      el("table", null, el("thead", null, el("tr", null, ...["Size", "Garments", "Tech pack", "Actual length", ""].map(t => el("th", { textContent: t })))), el("tbody", null, ...rows.map(x => x.tr))),
+      el("div", { className: "lenfill" }, el("button", { type: "button", textContent: "Done", onclick: () => { closePop(); store.set(); stale(); showCons(); } })));
+    Object.assign(box.style, { position: 'fixed', left: '50%', top: '8vh', transform: 'translateX(-50%)', maxHeight: '80vh', overflow: 'auto', width: 'min(640px,94vw)', background: 'var(--bg,#fff)', color: 'inherit', border: '1px solid #999', borderRadius: '8px', padding: '14px', boxShadow: '0 8px 30px rgba(0,0,0,.3)', zIndex: 50 });
+    document.body.appendChild(box); pop = box;
+  }
+
   /* ---- 2. consumption ---- */
   function showCons() {
     const matched = pos.length ? Berne.matchOrders(styles, pos).matched : null;
@@ -239,14 +268,18 @@
     const cols = [
       col("Item code", 80, r => r.i.code), col("Legacy Part #", 92, r => r.i.legacy), col("Item name", 320, r => r.i.name), col("Style", 84, r => r.u.style.code), col("BOM line", 78, r => r.u.line.no),
       col("Location", 420, r => r.u.line.locations, { cell: r => clamp(r.u.line.locations) }),
-      col("Tech pack measure", 140, r => r.u.line.measure.replace(/^NA\s*/, ""), { cell: r => {
+      col("Tech pack measure", 190, r => r.u.line.measure.replace(/^NA\s*/, ""), { cell: r => {
         const text = r.u.line.measure.replace(/^NA\s*/, "");
-        const missing = r.u.kind === "chart" && matched && matched.some(p => Berne.isUsed(r.u, [p]) && (p.sz.group === null || !Berne.chartLength(r.u.style, r.u.line, p.sz.size, p.sz.group)));
-        if (!missing) return text;
-        const e = el("input", { type: "text", value: r.c.length || "", placeholder: "type length", className: r.c.length ? "" : "nt" });
-        e.setAttribute("aria-label", `Length ${r.u.style.code} ${r.i.code}`);
-        e.onchange = () => { if (e.value.trim()) r.c.length = e.value.trim(); else delete r.c.length; e.className = r.c.length ? "" : "nt"; store.set(); stale(); };
-        return el("div", null, el("div", { textContent: text + " (not in chart)" }), e);
+        if (!["chart", "sized"].includes(r.u.kind)) return text;
+        const mine = (matched || []).filter(p => Berne.isUsed(r.u, [p]));
+        if (!mine.length) return text;
+        const zs = Berne.zipSizes(r.u.style, r.u.line, mine), lens = () => r.c.lengths || {};
+        const miss = zs.rows.filter(z => !z.tech && Berne.parseLen(lens()[z.key]) === null && Berne.parseLen(r.c.length) === null).length;
+        const edited = Object.keys(lens()).length;
+        const b = el("button", { type: "button", className: "ghost", textContent: miss ? `Lengths: ${miss} missing` : edited ? `Lengths: ${edited} changed` : "Lengths by size" });
+        if (miss) b.classList.add("nt");
+        b.onclick = () => lengthsDialog(r, zs, text);
+        return el("div", null, el("div", { textContent: text + (zs.rows.some(z => !z.tech) ? " (not in chart)" : "") }), b);
       } }),
       col("Per garment", 115, per, { vals: r => one(per(r) === "" ? "(Missing)" : per(r)), cell: r => {
         const e = el("input", { type: "number", min: "0", step: "any", value: per(r) });

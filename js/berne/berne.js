@@ -569,16 +569,68 @@ const SpecParser = (() => {
     if (!c.length && word === 'fly') c = zips.filter(p => /front zipper/i.test(p.name));
     const byInseam = new Map();
     for (const p of c) { const m = p.comment.match(/(\d{2})\s*["”]?\s*inseam/i); if (m) byInseam.set(m[1], p); }
-    const p = byInseam.size ? byInseam.get(group) : c.length === 1 ? c[0] : null;
-    if (!p) return null;
-    const row = p.rows.find(r => r.group === group) || (p.rows.length === 1 ? p.rows[0] : null);
-    const v = row && row.values[Object.keys(row.values).find(z => normSize(z) === size)];
-    return v && !v.bad ? { text: `${v.text} In.`, value: v.value, pom: p.code } : null;
+    const at = (p, g) => {
+      const row = p.rows.find(r => r.group === g) || (p.rows.length === 1 ? p.rows[0] : null);
+      const v = row && row.values[Object.keys(row.values).find(z => normSize(z) === size)];
+      return v && !v.bad ? { text: `${fmtIn(v.value)} In.`, value: v.value, pom: p.code } : null;
+    };
+    if (byInseam.size && byInseam.has(group)) return at(byInseam.get(group), group);
+    if (!byInseam.size && c.length === 1) return at(c[0], group);
+    // waist x inseam size whose inseam has no row of its own: the waist column is used when every row agrees
+    const all = c.map(p => at(p, group)).filter(Boolean);
+    return all.length === c.length && all.length && all.every(x => x.value === all[0].value) ? all[0] : null;
+  }
+  // 6.5 -> "6 1/2" (sixteenths), the way the tech pack writes it
+  function fmtIn(v) {
+    const w = Math.floor(v + 1e-9), f = Math.round((v - w) * 16);
+    if (f === 16) return String(w + 1);
+    if (!f) return String(w);
+    let n = f, d = 16; while (n % 2 === 0) { n /= 2; d /= 2; }
+    return `${w ? w + ' ' : ''}${n}/${d}`;
+  }
+  // "7", "7.5", "6 1/2", '6 1/2"', "7 in" -> inches, or null
+  function parseLen(t) {
+    const m = String(t == null ? '' : t).trim().match(/^(\d+(?:\.\d+)?)?\s*(?:(\d+)\s*\/\s*(\d+))?\s*(?:in\.?|inch(?:es)?|"|”|'')?$/i);
+    if (!m || (!m[1] && !m[2])) return null;
+    const v = (+m[1] || 0) + (m[2] ? +m[2] / +m[3] : 0);
+    return v > 0 ? v : null;
+  }
+  /* Zipper lengths by garment size for one BOM line.
+     Tech pack length per PO size; the key is what a user-typed length belongs to: the waist for waist x inseam sizes
+     (when every inseam of that waist has the same length), otherwise the full size. */
+  function zipSizes(st, l, mine) {
+    const kind = lineKind(l), m = l.measure.match(/(\d+(?:\.\d+)?)\s*@\s*(.+)$/), list = [];
+    for (const p of mine) {
+      let tech = null;
+      if (kind === 'chart') tech = p.sz.group === null ? null : chartLength(st, l, p.sz.size, p.sz.group);
+      else if (kind === 'sized' && m && inches(m[2]) !== null) tech = { value: inches(m[2]), text: `${fmtIn(inches(m[2]))} In.` };
+      list.push({ p, tech });
+    }
+    const byWaist = new Map();
+    for (const e of list) if (e.p.sz.wi) { const k = e.p.sz.size; byWaist.set(k, [...(byWaist.get(k) || []), e]); }
+    const rows = new Map(), of = new Map();
+    for (const e of list) {
+      const sz = e.p.sz, same = sz.wi && new Set(byWaist.get(sz.size).map(x => x.tech ? x.tech.value : 'x')).size === 1;
+      const key = same ? sz.size : sz.label, label = same ? `Waist ${sz.size}` : sz.label;
+      let r = rows.get(key);
+      if (!r) rows.set(key, r = { key, label, sizes: new Set(), qty: 0, tech: e.tech, sort: sz.sort, waist: sz.wi ? +sz.size : 0 });
+      r.sizes.add(sz.label); r.qty += e.p.qty; of.set(e.p, r);
+    }
+    return { rows: [...rows.values()].sort((a, b) => a.waist - b.waist || a.sort - b.sort), of };
+  }
+  // the length used for one PO line: typed length for its size, else tech pack, else the single typed length
+  function lengthFor(zs, p, ov) {
+    const r = zs.of.get(p), typed = ov && ov.lengths && r && ov.lengths[r.key];
+    const v = parseLen(typed);
+    if (v !== null) return { text: `${fmtIn(v)} In.`, value: v, changed: !r.tech || Math.abs(r.tech.value - v) > 1e-9, tech: r.tech, typed: true };
+    if (r && r.tech) return { text: r.tech.text, value: r.tech.value, tech: r.tech };
+    const one = ov && parseLen(ov.length);
+    return one !== null && one !== undefined ? { text: `${fmtIn(one)} In.`, value: one, typed: true, changed: true } : null;
   }
 
   // PO size + X-ref suffix -> size and group of a tech pack
   function resolveSize(st, pl) {
-    const w = pl.sizeText.toUpperCase().match(/^\s*(\d{2})\s*X\s*(\d{2})\s*$/);
+    const w = pl.sizeText.toUpperCase().match(/^\s*(\d{2,3})\s*[X×*\/]\s*(\d{2})\s*$/);   // waist x inseam, e.g. 32X28
     let size, group;
     if (w) { size = w[1]; group = w[2]; }
     else {
@@ -590,7 +642,7 @@ const SpecParser = (() => {
     const listed = st.valid.list.some(v => normSize(v.size) === normSize(size) && v.group === group);
     const label = w ? `${size}X${group}` : `${pl.sizeText}${group ? ' ' + (group === 'R' ? 'Regular' : group === 'T' ? 'Tall' : group) : ''}`;
     const order = (st.meas.sizes.findIndex(z => normSize(z) === normSize(size)) + 1) || 999;
-    return { size: normSize(size), group, label, inChart, listed, sort: (w ? +group : group === 'T' ? 2 : 1) * 1000 + order };
+    return { size: normSize(size), group, label, inChart, listed, wi: !!w, sort: (w ? +group : group === 'T' ? 2 : 1) * 1000 + order };
   }
 
   // match every PO line to a tech pack style + colorway
@@ -633,19 +685,17 @@ const SpecParser = (() => {
         const per = ov.per !== undefined && ov.per !== '' && ov.per !== null ? +ov.per : d.per;
         if (!(per > 0)) { missing.push(`${st.code} line ${l.no}`); continue; }
         const waste = ov.waste !== undefined && ov.waste !== '' ? +ov.waste : +opt.waste || 0;
-        const agg = new Map();
+        const agg = new Map(), zs = u.kind === 'chart' || u.kind === 'sized' ? zipSizes(st, l, mine) : null, noLen = new Set();
         for (const p of mine) {
           const cw = colorFor(st, l, p);
           let itemSize = '', note = [], lenSort = 0;
-          if (u.kind === 'chart') {
-            const len = p.sz.group === null ? null : chartLength(st, l, p.sz.size, p.sz.group);
-            if (len) { itemSize = len.text; lenSort = len.value; }
-            else if (str(ov.length)) { itemSize = str(ov.length); lenSort = inches(itemSize) || parseFloat(itemSize) || 0; note.push('Length typed by user'); }
-            else {
-              itemSize = 'CHECK'; note.push('Length not found in measurement chart');
-              warns.push(`${st.code} item ${l.code} (${l.locations}): zipper length is not in the measurement chart. Booked as "CHECK" - type the length in step 2.`);
-            }
-          } else if (u.kind === 'sized' || u.kind === 'cut') {
+          if (zs) {
+            const len = lengthFor(zs, p, ov);
+            if (len) {
+              itemSize = len.text; lenSort = len.value;
+              if (len.typed && len.changed) note.push(len.tech ? `Length typed by user (tech pack ${len.tech.text})` : 'Length typed by user');
+            } else { itemSize = 'CHECK'; note.push('Length not found in measurement chart'); noLen.add(zs.of.get(p).label); }
+          } else if (u.kind === 'cut') {
             itemSize = (l.measure.match(/@\s*(.+)$/) || [])[1] || '';
             lenSort = inches(itemSize) || 0;
           }
@@ -664,6 +714,7 @@ const SpecParser = (() => {
           });
           a['GMT qty'] += p.qty; a._qty.set(`${p.po}|${p.row}`, p.qty); note.forEach(n => a._notes.add(n));
         }
+        if (noLen.size) warns.push(`${st.code} item ${l.code} (${l.locations}): zipper length missing for ${[...noLen].join(', ')}. Booked as "CHECK" - type the lengths in step 2.`);
         for (const a of agg.values()) {
           a['Required'] = r4(a['GMT qty'] * per * (1 + waste / 100)); a['Remarks'] = [...a._notes].join('; ');
           rows.push(a);
@@ -787,6 +838,6 @@ const SpecParser = (() => {
     ];
   }
 
-  const api = { nk, normSize, colorFor, lineKind, inches, parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, combine, tidyCodes, itemName, subType, garmentQty, defaults, chartLength, bookingSheets, writeXlsx, COLS, DETAIL_COLS };
+  const api = { nk, normSize, colorFor, lineKind, inches, parse, readPdf, parsePo, uniqueItems, matchOrders, isUsed, createBooking, combine, tidyCodes, itemName, subType, garmentQty, defaults, chartLength, zipSizes, lengthFor, parseLen, fmtIn, bookingSheets, writeXlsx, COLS, DETAIL_COLS };
   if (typeof module !== 'undefined') module.exports = api; else root.Berne = api;
 })(typeof self !== 'undefined' ? self : this);

@@ -99,13 +99,13 @@
     if (!bf.length) { $("bkmsg").textContent = "Choose at least one ERP booking file."; return; }
     $("bkgo").disabled = $("bktpl").disabled = true; $("bkres").hidden = true; result = null; U.closePop();
     try {
-      const warns = [], base = await load(warns), bookings = [], cons = { rows: [], warnings: [] }, failed = [];
+      const warns = [], base = await load(warns), bookings = [], cons = { rows: [], warnings: [], lengths: new Map() }, failed = [];
       for (const f of bf) {
         $("bkmsg").textContent = `Reading ${f.name}...`;
         try { bookings.push(BerneCheck.parseBooking(await sheets(f), f.name)); } catch (e) { failed.push(`${f.name}: booking NOT checked - ${e.message}`); }
       }
       for (const f of $("bkfc").files) {
-        try { const c = BerneCheck.parseConsumption(await sheets(f), f.name); cons.rows.push(...c.rows); cons.warnings.push(...c.warnings); } catch (e) { failed.push(`${f.name}: consumption file NOT read - ${e.message}`); }
+        try { const c = BerneCheck.parseConsumption(await sheets(f), f.name); cons.rows.push(...c.rows); cons.warnings.push(...c.warnings); c.lengths.forEach((v, k) => cons.lengths.set(k, v)); } catch (e) { failed.push(`${f.name}: consumption file NOT read - ${e.message}`); }
       }
       if (!bookings.length) throw new Error(failed.join(" "));
       data = { ...base, bookings, cons, warns, failed };

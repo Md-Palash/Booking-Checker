@@ -1,7 +1,7 @@
 /* Berne booking checker: ERP booking (Excel) x tech packs x PO x consumption file. Needs berne.js. */
 (function (root) {
   const B = typeof module !== 'undefined' ? require('./berne.js') : root.Berne;
-  const { nk, normSize, colorFor, lineKind, inches, itemName, chartLength, matchOrders } = B;
+  const { nk, normSize, colorFor, lineKind, inches, itemName, chartLength, matchOrders, zipSizes, lengthFor, parseLen, fmtIn } = B;
   const str = v => String(v == null ? '' : v).replace(/ /g, ' ').replace(/\s+/g, ' ').trim();
   const num = v => { const t = str(v).replace(/,/g, ''); return /^-?\d+(\.\d+)?$/.test(t) ? +t : null; };
   const r2 = n => Math.round(n * 100) / 100;
@@ -124,10 +124,22 @@
     ['gmt', /^(FG|GMT|GARMENT)COLOU?R$/], ['color', /^(ITEM|MATERIAL)COLOU?RS?$/], ['per', /^CONSUMPTION(PERGARMENT|PERGMT|GMT|PERPC|PERPCS)?$|^CONS(PERGMT|GMT)?$/],
     ['unit', /^(CONSUMPTION)?(UNIT|UOM)$/], ['waste', /^WASTAGE|^WASTE/]];
   function parseConsumption(sheets, file) {
-    const rows = [], warnings = [];
+    const rows = [], warnings = [], lengths = new Map();
     for (const sh of sheets) {
-      let C = null;
+      let C = null, Z = null;
       sh.rows.forEach((row, r) => {
+        const z = {};
+        row.forEach((v, i) => { const k = nk(v); if (/^STYLE(NO|CODE)?$/.test(k)) z.style = i; else if (/^BOMLINE(NO)?$/.test(k)) z.line = i; else if (/^(GARMENT)?SIZE(KEY)?$/.test(k)) z.size = i; else if (/^(ACTUAL|NEW|CORRECTED)ZIPPERLENGTH$|^ACTUALLENGTH$/.test(k)) z.len = i; });
+        if ('style' in z && 'size' in z && 'len' in z) { Z = z; C = null; return; }
+        if (Z) {
+          const style = str(row[Z.style]), size = str(row[Z.size]), t = str(row[Z.len]);
+          if (!t) return;
+          const v = parseLen(t), where = `${file} row ${r + 1}`;
+          if (!style || !size) { warnings.push(`${where}: style and size are needed for a zipper length - ignored.`); return; }
+          if (v === null) { warnings.push(`${where}: zipper length "${t}" is not a length (write 7 or 6 1/2) - ignored.`); return; }
+          const k = `${nk(style)}|${('line' in Z && num(str(row[Z.line]))) || ''}|${nk(size.replace(/^WAIST/i, 'W'))}`;
+          lengths.set(k, v); return;
+        }
         const c = {};
         row.forEach((v, i) => { const hit = CONS_COLS.find(([k, re]) => !(k in c) && re.test(nk(v))); if (hit) c[hit[0]] = i; });
         if ('style' in c && 'per' in c && ('code' in c || 'name' in c)) { C = c; return; }
@@ -141,8 +153,8 @@
         rows.push({ style: nk(style), code: nk(get('code')), name: get('name'), line: num(get('line')), gmt: nk(get('gmt')), color: get('color'), per, unit: unitOf(get('unit')), waste: num(get('waste').replace('%', '')) || 0, where, used: false });
       });
     }
-    if (!rows.length && !warnings.length) warnings.push(`${file}: no consumption rows found. Needed headings: Style, Item code, Consumption, Unit.`);
-    return { rows, warnings };
+    if (!rows.length && !lengths.size && !warnings.length) warnings.push(`${file}: no consumption rows found. Needed headings: Style, Item code, Consumption, Unit.`);
+    return { rows, warnings, lengths };
   }
 
   /* ---------- helpers ---------- */
@@ -238,9 +250,19 @@
   const DEFAULTS = { maxPcs: 6, maxLen: 6, maxPack: 8, absPcs: 5, absLen: 5, absCone: 2 };
   const RANK = { 'DEFECT': 0, 'CHECK': 1, 'NOT VERIFIED': 2, 'OK': 3 };
 
+  // lengths typed in the consumption file for one BOM line, by size key
+  let LEN = new Map();
+  function typedLengths(st, l, zs) {
+    const ov = { lengths: {} };
+    for (const r of zs.rows) {
+      const nsz = nk(r.key.replace(/^Waist /, 'W')), v = LEN.get(`${nk(st.code)}|${l.no}|${nsz}`) ?? LEN.get(`${nk(st.code)}||${nsz}`);
+      if (v !== undefined) ov.lengths[r.key] = v;
+    }
+    return ov;
+  }
   function check(styles, pos, bookings, cons, opt) {
     opt = { ...DEFAULTS, ...(opt || {}) };
-    cons = cons || { rows: [], warnings: [] }; cons.rows.forEach(r => r.used = false);
+    cons = cons || { rows: [], warnings: [] }; cons.rows.forEach(r => r.used = false); LEN = cons.lengths || new Map();
     const M = matchOrders(styles, pos), matched = M.matched, poNos = pos.map(p => nk(p.po));
     const out = bookings.map(bk => ({ bk, rows: [], notes: bk.warnings.map(t => ({ sev: 'DEFECT', text: t })) }));
     const groups = new Map(), covered = new Map();
@@ -341,10 +363,9 @@
         if (isZip && known) {
           const map = new Map(); let unknown = 0;
           for (const i of items) {
-            const x = i.x || lines[0], kind = lineKind(x.l), m = measureOf(x.l);
+            const x = i.x || lines[0], zs = zipSizes(cw.st, x.l, mine), ov = typedLengths(cw.st, x.l, zs);
             for (const p of mine) {
-              const ch = kind === 'chart' ? (p.sz.group === null ? null : chartLength(cw.st, x.l, p.sz.size, p.sz.group)) : null;
-              const len = kind === 'chart' ? ch && ch.value : m.len;
+              const lf = lengthFor(zs, p, ov), len = lf && lf.value;
               if (!len) { unknown += p.qty; continue; }
               const k = Math.round(len * 1000) / 1000, b = map.get(k) || { len: k, req: 0, gmt: new Map(), sizes: new Set(), parts: [] };
               b.req += p.qty * i.per * wasteOf(i); b.gmt.set(p.row, p.qty); b.sizes.add(p.sz.label); map.set(k, b);
@@ -519,6 +540,8 @@
     }
     if (zipNo(bl.code)) {
       const fixed = lines.filter(x => lineKind(x.l) === 'sized').map(x => measureOf(x.l).len), d2 = toInches(bl.size);
+      const typed = lines.flatMap(x => [...LEN].filter(([k]) => k.startsWith(`${nk(cw.st.code)}|${x.l.no}|`) || k.startsWith(`${nk(cw.st.code)}||`)).map(([, v]) => v));
+      if (typed.some(v => Math.abs(v - d2) < 0.01)) return;
       if (fixed.length === lines.length && d2 !== null && !fixed.some(v => Math.abs(v - d2) < 0.01)) flag(row, 'DEFECT', `Zipper length ${d2}" - tech pack says ${uniq(fixed).join(' / ')}"`);
     }
   }
@@ -562,7 +585,15 @@
     for (const r of open.filter(r => /carton stickers/i.test(r.Findings))) rows.push({ 'Needed now': 'YES', 'Style': r.Style.split(' ').pop(), 'BOM line': '', 'Item code': '', 'Item name': r['Item name'], 'Location': '', 'Tech pack colors': '', 'Tech pack value': '', 'Consumption': '', 'Unit': 'Pcs', 'Wastage %': '' });
     rows.sort((a, b) => (b['Needed now'] === 'YES') - (a['Needed now'] === 'YES'));
     const W = [11, 10, 9, 10, 55, 36, 36, 16, 13, 7, 11];
-    return [{ name: 'Consumption', rows: [cols.map(v => ({ v, s: 1 })), ...rows.map(r => cols.map(c => ({ v: r[c], s: c === 'Consumption' || c === 'Wastage %' ? 3 : 2 })))], widths: W, freeze: 1, filter: 1 }];
+    const zc = ['Style', 'BOM line', 'Item code', 'Location', 'Size', 'Garment qty', 'Tech pack length', 'Actual length'], zr = [];
+    for (const st of uniq(matched.map(p => p.style))) for (const l of st.bom) {
+      if (!['chart', 'sized'].includes(lineKind(l))) continue;
+      const mine = matched.filter(p => p.style === st && colorFor(st, l, p));
+      if (!mine.length) continue;
+      for (const r of zipSizes(st, l, mine).rows) zr.push([st.code, l.no, l.code, l.locations, r.label, r.qty, r.tech ? r.tech.text : 'NOT FOUND', ''].map((v, i) => ({ v, s: i === 7 ? 3 : 2 })));
+    }
+    return [{ name: 'Consumption', rows: [cols.map(v => ({ v, s: 1 })), ...rows.map(r => cols.map(c => ({ v: r[c], s: c === 'Consumption' || c === 'Wastage %' ? 3 : 2 })))], widths: W, freeze: 1, filter: 1 },
+      { name: 'Zipper lengths', rows: [zc.map(v => ({ v, s: 1 })), ...zr], widths: [11, 9, 10, 40, 14, 12, 16, 14], freeze: 1, filter: 1 }];
   }
 
   const api = { readXlsx, parseBooking, parseConsumption, check, reportSheets, templateSheets, DEFAULTS, COLS };
