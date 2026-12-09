@@ -257,37 +257,70 @@
 
   const usedMine = (u, matched) => (matched || []).filter(p => Berne.isUsed(u, [p]));
   const colorSet = r => r.i.uses.reduce((n, u) => n + Object.values((cons[u.key] || {}).colors || {}).filter(v => v && (v.per || v.waste || v.supplier)).length, 0);
-  /* consumption, wastage and supplier by item color: fabric from another mill has another cuttable width.
-     Lists every color of the item (all BOM lines and styles), so the user sees which color is which. */
+  /* Fabric consumption, style wise and color wise. One block per style that uses the item: consumption / wastage for
+     the whole style, then each item color of that style (own consumption, wastage, supplier where it differs).
+     The totals at the bottom are what will be booked: required quantity per item color and supplier. */
   function colorsDialog(r, matched) {
     closePop();
-    const baseSup = supplier[r.i.key] ?? r.i.supplier ?? "", list = [];
+    const has = v => v !== undefined && v !== "" && v !== null && !isNaN(+v);
+    const baseSup = supplier[r.i.key] ?? r.i.supplier ?? "", gw = () => $("bnw").value || "0", blocks = [];
     for (const u of r.i.uses) {
       if (!selected.has(r.i.key)) continue;
-      const mine = usedMine(u, matched);
-      for (const cr of Berne.colorRows(u.style, u.line, mine)) list.push({ u, cr, c: cons[u.key] = cons[u.key] || {}, d: Berne.defaults(u.line, (cons[u.key] || {}).unit) });
+      const crs = Berne.colorRows(u.style, u.line, usedMine(u, matched), true);
+      if (crs.length) blocks.push({ u, crs, c: cons[u.key] = cons[u.key] || {}, d: Berne.defaults(u.line, (cons[u.key] || {}).unit) });
     }
-    list.sort((a, b) => a.cr.color.localeCompare(b.cr.color) || a.u.style.code.localeCompare(b.u.style.code) || a.u.line.no - b.u.line.no);
-    const unit = list.length ? list[0].d.unit : "";
-    const rows = list.map(x => {
-      const ov = () => (x.c.colors = x.c.colors || {}), cur = () => (x.c.colors || {})[x.cr.key] || {}, basePer = x.c.per ?? x.d.per ?? "";
-      const tidy = () => { const v = ov()[x.cr.key]; if (v && !v.per && !v.waste && !v.supplier) delete ov()[x.cr.key]; if (!Object.keys(ov()).length) delete x.c.colors; };
-      const mk = (field, type, ph) => { const e = el("input", { type, value: cur()[field] ?? "", placeholder: ph }); if (type === "number") { e.min = "0"; e.step = "any"; }
-        e.setAttribute("aria-label", `${field} ${x.u.style.code} ${x.u.line.no} ${x.cr.color}`);
-        e.onchange = () => { const v = e.value.trim(); if (v) (ov()[x.cr.key] = ov()[x.cr.key] || {})[field] = v; else if (ov()[x.cr.key]) delete ov()[x.cr.key][field]; tidy(); paint(); }; return e; };
-      const per = mk("per", "number", basePer === "" ? "type" : `${basePer}`), waste = mk("waste", "number", x.c.waste ?? ($("bnw").value || "0")), sup = mk("supplier", "text", baseSup || "supplier"), st = el("td");
-      sup.setAttribute("list", "bnsups");
-      const paint = () => { per.className = per.value || basePer !== "" ? "" : "nt"; st.textContent = !per.value && basePer === "" ? "MISSING" : per.value ? "typed" : "per garment value"; };
-      paint();
-      return el("tr", null, el("td", { textContent: x.cr.color + (x.cr.ref ? ` (${x.cr.ref})` : "") }), el("td", { textContent: [...x.cr.garments].join(", ") }), el("td", { textContent: x.u.style.code }), el("td", { textContent: String(x.u.line.no) }), el("td", { textContent: String(x.cr.qty) }), el("td", null, per), el("td", null, waste), el("td", null, sup), st);
-    });
+    blocks.sort((a, b) => a.u.style.code.localeCompare(b.u.style.code) || a.u.line.no - b.u.line.no);
+    const unit = blocks.length ? blocks[0].d.unit : "", fmt = n => (Math.round(n * 100) / 100).toLocaleString();
+    const sumBody = el("tbody"), calc = [];
+    const refresh = () => {
+      const tot = new Map();
+      for (const f of calc) {
+        const x = f(); if (!x) continue;
+        const k = x.color + "|" + x.sup, t = tot.get(k) || { color: x.color, sup: x.sup, qty: 0, req: 0 };
+        t.qty += x.qty; t.req += x.req; tot.set(k, t);
+      }
+      sumBody.replaceChildren(...[...tot.values()].sort((a, b) => a.color.localeCompare(b.color) || a.sup.localeCompare(b.sup)).map(t =>
+        el("tr", null, el("td", { textContent: t.color }), el("td", { textContent: t.sup || "-" }), el("td", { textContent: fmt(t.qty) }), el("td", { textContent: `${fmt(t.req)} ${unit}` }))));
+    };
+    const field = (obj, key, type, ph, after) => { const e = el("input", { type, value: obj()[key] ?? "", placeholder: ph }); if (type === "number") { e.min = "0"; e.step = "any"; }
+      e.onchange = () => { after(e.value.trim()); refresh(); }; return e; };
+    const body = [];
+    for (const b of blocks) {
+      const sp = field(() => b.c, "per", "number", "type", v => { if (v) b.c.per = v; else delete b.c.per; paintAll(); });
+      const sw = field(() => b.c, "waste", "number", gw(), v => { if (v) b.c.waste = v; else delete b.c.waste; paintAll(); });
+      const paints = [], paintAll = () => paints.forEach(f => f());
+      body.push(el("tr", { className: "grp" }, el("td", { colSpan: 3, textContent: `${b.u.style.code} - ${b.u.style.name} (BOM line ${b.u.line.no})` }),
+        el("td", null, sp), el("td", null, sw), el("td", { colSpan: 3, textContent: `${unit} per garment and wastage % for all colors of this style` })));
+      for (const cr of b.crs) {
+        const cur = () => (b.c.colors || {})[cr.key] || {}, ov = () => (b.c.colors = b.c.colors || {});
+        const set = (f, v) => { if (v) (ov()[cr.key] = ov()[cr.key] || {})[f] = v; else if (ov()[cr.key]) delete ov()[cr.key][f]; const o = ov()[cr.key]; if (o && !o.per && !o.waste && !o.supplier) delete ov()[cr.key]; if (!Object.keys(ov()).length) delete b.c.colors; };
+        const per = field(cur, "per", "number", "style value", v => { set("per", v); paint(); });
+        const waste = field(cur, "waste", "number", "style value", v => { set("waste", v); paint(); });
+        const sup = field(cur, "supplier", "text", baseSup || "supplier", v => set("supplier", v)); sup.setAttribute("list", "bnsups");
+        const need = el("td"), st = el("td");
+        const eff = () => ({ per: has(cur().per) ? +cur().per : has(b.c.per) ? +b.c.per : b.d.per || 0, waste: has(cur().waste) ? +cur().waste : has(b.c.waste) ? +b.c.waste : +gw() });
+        const paint = () => { const e = eff(); per.className = cr.notOnPo || e.per > 0 ? "" : "nt";
+          need.textContent = cr.notOnPo ? "" : e.per > 0 ? fmt(cr.qty * e.per * (1 + e.waste / 100)) : "";
+          st.textContent = cr.notOnPo ? "not on this PO" : e.per > 0 ? (has(cur().per) ? "color value" : "style value") : "MISSING"; };
+        paints.push(paint); paint();
+        calc.push(() => { if (cr.notOnPo) return null; const e = eff(); return e.per > 0 ? { color: cr.color + (cr.ref ? ` (${cr.ref})` : ""), sup: String(cur().supplier || "").trim() || baseSup, qty: cr.qty, req: cr.qty * e.per * (1 + e.waste / 100) } : null; });
+        body.push(el("tr", null, el("td", { textContent: cr.color + (cr.ref ? ` (${cr.ref})` : "") }), el("td", { textContent: [...cr.garments].join(", ") }), el("td", { textContent: cr.qty ? String(cr.qty) : "-" }),
+          el("td", null, per), el("td", null, waste), el("td", null, sup), el("td", { className: "num" }, need), st));
+        // required cell shows number; keep status in last column
+        body[body.length - 1].replaceChildren(...[...body[body.length - 1].children].slice(0, 6), need, st);
+      }
+    }
+    refresh();
     const dl = el("datalist", { id: "bnsups" }, ...[...new Set(items.map(i => supplier[i.key] ?? i.supplier).filter(Boolean))].map(v => el("option", { value: v })));
     const box = el("div", { className: "pop lenpop", role: "dialog" }, dl,
-      el("h3", { textContent: `By item color - ${r.i.code}` }),
-      el("p", { textContent: `${r.i.name}. Type consumption (${unit} per garment), wastage % or supplier for each color. A box left empty uses the "Per garment" value of that BOM line (shown in grey), so fill only what differs. Each supplier is booked separately.` }),
-      el("table", null, el("thead", null, el("tr", null, ...["Item color", "Garment colors", "Style", "BOM line", "Garments", `Consumption (${unit})`, "Wastage %", "Supplier", ""].map(t => el("th", { textContent: t })))), el("tbody", null, ...rows)),
+      el("h3", { textContent: `Consumption by style and color - ${r.i.code}` }),
+      el("p", { textContent: `${r.i.name}. Each style has its own consumption (${unit} per garment) and wastage; type it on the style line. If a color of that style needs another value (different cuttable width), type it on the color line, and type the supplier where it differs. Empty color boxes use the style value. The total below is what will be booked, per item color and supplier.` }),
+      el("table", null, el("thead", null, el("tr", null, ...["Style / item color", "Garment colors", "Garments", `Consumption (${unit})`, "Wastage %", "Supplier", `Required (${unit})`, ""].map(t => el("th", { textContent: t })))), el("tbody", null, ...body)),
+      el("h4", { textContent: "To be booked (all styles together)" }),
+      el("table", null, el("thead", null, el("tr", null, ...["Item color", "Supplier", "Garments", "Required"].map(t => el("th", { textContent: t })))), sumBody),
       el("div", { className: "lenfill" }, el("button", { type: "button", textContent: "Done", onclick: () => { closePop(); store.set(); stale(); showCons(); } })));
-    Object.assign(box.style, { position: 'fixed', left: '50%', top: '8vh', transform: 'translateX(-50%)', maxHeight: '80vh', overflow: 'auto', width: 'min(980px,96vw)', background: 'var(--bg,#fff)', color: 'inherit', border: '1px solid #999', borderRadius: '8px', padding: '14px', boxShadow: '0 8px 30px rgba(0,0,0,.3)', zIndex: 50 });
+    Object.assign(box.style, { position: 'fixed', left: '50%', top: '6vh', transform: 'translateX(-50%)', maxHeight: '86vh', overflow: 'auto', width: 'min(1060px,97vw)', background: 'var(--bg,#fff)', color: 'inherit', border: '1px solid #999', borderRadius: '8px', padding: '14px', boxShadow: '0 8px 30px rgba(0,0,0,.3)', zIndex: 50 });
+    box.querySelectorAll("tr.grp td").forEach(td => td.style.cssText += ";background:rgba(120,140,170,.18);font-weight:600");
     document.body.appendChild(box); pop = box;
   }
 
