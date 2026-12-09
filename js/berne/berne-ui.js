@@ -264,8 +264,7 @@
     closePop();
     const has = v => v !== undefined && v !== "" && v !== null && !isNaN(+v);
     const baseSup = supplier[r.i.key] ?? r.i.supplier ?? "", gw = () => $("bnw").value || "0", blocks = [];
-    for (const u of r.i.uses) {
-      if (!selected.has(r.i.key)) continue;
+    for (const u of [r.u]) {            // only the style / BOM line of the row that was clicked
       const crs = Berne.colorRows(u.style, u.line, usedMine(u, matched), true);
       if (crs.length) blocks.push({ u, crs, c: cons[u.key] = cons[u.key] || {}, d: Berne.defaults(u.line, (cons[u.key] || {}).unit) });
     }
@@ -313,10 +312,10 @@
     refresh();
     const dl = el("datalist", { id: "bnsups" }, ...[...new Set(items.map(i => supplier[i.key] ?? i.supplier).filter(Boolean))].map(v => el("option", { value: v })));
     const box = el("div", { className: "pop lenpop", role: "dialog" }, dl,
-      el("h3", { textContent: `Consumption by style and color - ${r.i.code}` }),
-      el("p", { textContent: `${r.i.name}. Each style has its own consumption (${unit} per garment) and wastage; type it on the style line. If a color of that style needs another value (different cuttable width), type it on the color line, and type the supplier where it differs. Empty color boxes use the style value. The total below is what will be booked, per item color and supplier.` }),
+      el("h3", { textContent: `${r.u.style.code} - ${r.i.code} by color (BOM line ${r.u.line.no})` }),
+      el("p", { textContent: `${r.i.name}. Style ${r.u.style.code} only. Type the consumption (${unit} per garment) and wastage for each item color of this style, and the supplier where it differs (different mill / cuttable width). Empty color boxes use the style value on the first line. The total for the whole PO is worked out when the booking is created.` }),
       el("table", null, el("thead", null, el("tr", null, ...["Style / item color", "Garment colors", "Garments", `Consumption (${unit})`, "Wastage %", "Supplier", `Required (${unit})`, ""].map(t => el("th", { textContent: t })))), el("tbody", null, ...body)),
-      el("h4", { textContent: "To be booked (all styles together)" }),
+      el("h4", { textContent: `Required for ${r.u.style.code} (this style only)` }),
       el("table", null, el("thead", null, el("tr", null, ...["Item color", "Supplier", "Garments", "Required"].map(t => el("th", { textContent: t })))), sumBody),
       el("div", { className: "lenfill" }, el("button", { type: "button", textContent: "Done", onclick: () => { closePop(); store.set(); stale(); showCons(); } })));
     Object.assign(box.style, { position: 'fixed', left: '50%', top: '6vh', transform: 'translateX(-50%)', maxHeight: '86vh', overflow: 'auto', width: 'min(1060px,97vw)', background: 'var(--bg,#fff)', color: 'inherit', border: '1px solid #999', borderRadius: '8px', padding: '14px', boxShadow: '0 8px 30px rgba(0,0,0,.3)', zIndex: 50 });
