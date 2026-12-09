@@ -539,12 +539,17 @@ const SpecParser = (() => {
     ['Woven', /duck|twill|taffeta|oxford|corduroy|^nylon/]];
   /* Item colors of one BOM line among the PO colorways: each can have its own consumption, wastage and supplier
      (fabric from another mill has another cuttable width). Key = the item color text of the BOM line. */
-  function colorRows(st, l, mine) {
+  function colorRows(st, l, mine, withAll) {
     const rows = new Map();
     for (const p of mine) {
       const cw = colorFor(st, l, p), key = nk(cw.color);
       if (!rows.has(key)) rows.set(key, { key, color: cw.color.replace(/\(\s*[A-Z0-9]{8,}\s*\)/, '').trim() || '(no item color)', ref: (cw.color.match(/\(\s*([A-Z0-9]{8,})\s*\)/) || [])[1] || '', garments: new Set(), qty: 0 });
       const r = rows.get(key); r.garments.add(cw.title); r.qty += p.qty;
+    }
+    // withAll: also the tech pack colors of this BOM line that the PO does not order (qty 0), so every color can be typed
+    if (withAll) for (const c of l.colors || []) {
+      const key = nk(c.color);
+      if (!rows.has(key)) rows.set(key, { key, color: c.color.replace(/\(\s*[A-Z0-9]{8,}\s*\)/, '').trim() || '(no item color)', ref: (c.color.match(/\(\s*([A-Z0-9]{8,})\s*\)/) || [])[1] || '', garments: new Set([c.title]), qty: 0, notOnPo: true });
     }
     return [...rows.values()].sort((a, b) => a.color.localeCompare(b.color));
   }

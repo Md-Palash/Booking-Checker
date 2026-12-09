@@ -289,7 +289,7 @@
       const sw = field(() => b.c, "waste", "number", gw(), v => { if (v) b.c.waste = v; else delete b.c.waste; paintAll(); });
       const paints = [], paintAll = () => paints.forEach(f => f());
       body.push(el("tr", { className: "grp" }, el("td", { colSpan: 3, textContent: `${b.u.style.code} - ${b.u.style.name} (BOM line ${b.u.line.no})` }),
-        el("td", null, sp), el("td", null, sw), el("td", { colSpan: 3, textContent: `${unit} per garment and wastage % for all colors of this style` })));
+        el("td", null, sp), el("td", null, sw), el("td", { colSpan: 2, textContent: "value for all colors" })));
       for (const cr of b.crs) {
         const cur = () => (b.c.colors || {})[cr.key] || {}, ov = () => (b.c.colors = b.c.colors || {});
         const set = (f, v) => { if (v) (ov()[cr.key] = ov()[cr.key] || {})[f] = v; else if (ov()[cr.key]) delete ov()[cr.key][f]; const o = ov()[cr.key]; if (o && !o.per && !o.waste && !o.supplier) delete ov()[cr.key]; if (!Object.keys(ov()).length) delete b.c.colors; };
@@ -319,6 +319,7 @@
       el("table", null, el("thead", null, el("tr", null, ...["Item color", "Supplier", "Garments", "Required"].map(t => el("th", { textContent: t })))), sumBody),
       el("div", { className: "lenfill" }, el("button", { type: "button", textContent: "Done", onclick: () => { closePop(); store.set(); stale(); showCons(); } })));
     Object.assign(box.style, { position: 'fixed', left: '50%', top: '6vh', transform: 'translateX(-50%)', maxHeight: '86vh', overflow: 'auto', width: 'min(1060px,97vw)', background: 'var(--bg,#fff)', color: 'inherit', border: '1px solid #999', borderRadius: '8px', padding: '14px', boxShadow: '0 8px 30px rgba(0,0,0,.3)', zIndex: 50 });
+    box.querySelectorAll("table").forEach(t => { t.style.width = "100%"; t.style.fontSize = "13px"; });
     box.querySelectorAll("tr.grp td").forEach(td => td.style.cssText += ";background:rgba(120,140,170,.18);font-weight:600");
     document.body.appendChild(box); pop = box;
   }
