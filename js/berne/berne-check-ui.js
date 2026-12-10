@@ -11,7 +11,7 @@
       <label>Tech packs (PDF)<input type="file" id="bkft" accept=".pdf" multiple></label>
       <label>Purchase orders (Excel)<input type="file" id="bkfp" accept=".xls,.xlsx" multiple></label>
       <label>ERP bookings (Excel)<input type="file" id="bkfb" accept=".xls,.xlsx" multiple></label>
-      <label>Consumption file (Excel, optional)<input type="file" id="bkfc" accept=".xls,.xlsx" multiple></label>
+      <label>Consumption files (ERP booking consumption reports, one per style - or the template; optional for pieces)<input type="file" id="bkfc" accept=".xls,.xlsx" multiple></label>
     </div>
     <div class="bnbar">
       <label>Allowed extra, pieces %<input type="number" id="bkp" value="6" min="0" step="any"></label>

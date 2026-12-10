@@ -123,9 +123,35 @@
   const CONS_COLS = [['style', /^STYLE(NO|CODE)?$/], ['line', /^BOMLINE(NO)?$/], ['code', /^(ITEM|MATERIAL)CODE$/], ['name', /^(ITEM|MATERIAL)(NAME|DESCRIPTION)$|^ITEM$|^DESCRIPTION$/],
     ['gmt', /^(FG|GMT|GARMENT)COLOU?R$/], ['color', /^(ITEM|MATERIAL)COLOU?RS?$/], ['per', /^CONSUMPTION(PERGARMENT|PERGMT|GMT|PERPC|PERPCS)?$|^CONS(PERGMT|GMT)?$/],
     ['unit', /^(CONSUMPTION)?(UNIT|UOM)$/], ['waste', /^WASTAGE|^WASTE/]];
+  /* ERP "Booking Consumption Report": one file per style + garment color. A small block (Buyer, Style, Season, PO, Color ...)
+     is followed by a table with Item Code, Cut.Width, Consump (Pc), Cons.+Wast.(Pc), UoM, Wastage % ...
+     The booked consumption is Cons.+Wast.(Pc): wastage is already in it, so wastage is not added again. */
+  function parseErpConsumption(sh, file, rows, warnings) {
+    let H = null, B = null, hits = 0;
+    sh.rows.forEach((row, r) => {
+      const keys = row.map(v => nk(v));
+      if (!H && keys.includes('STYLE') && keys.includes('COLOR') && (keys.includes('BUYER') || keys.includes('SEASON'))) { B = { r, keys }; return; }
+      if (B && B.r === r - 1 && !H) { const g = k => str(row[B.keys.indexOf(k)]); B.style = g('STYLE'); B.gmt = g('COLOR'); B.po = g('PO/BUYDATE') || g('PO'); B.rev = g('REVISE'); return; }
+      if (!H) {
+        const c = {}; keys.forEach((k, i) => { if (/^ITEMCODE$/.test(k)) c.code = i; else if (/^(ITEM|FABRIC)$|^ITEMNAME$/.test(k) && !('name' in c)) c.name = i; else if (/^ITEMCOLOU?R$/.test(k)) c.color = i; else if (/^FABRICDES/.test(k)) c.desc = i; else if (/^CONS(UMP)?\+?WAST/.test(k.replace(/[^A-Z+]/g, ''))) c.tot = i; else if (/^CONSUMP(\(PC\)|PC)$/.test(k.replace(/[^A-Z()+]/g, ''))) c.base = i; else if (/^UOM$/.test(k)) c.unit = i; else if (/^WASTAGE/.test(k)) c.waste = i; else if (/^CUT/.test(k)) c.cut = i; else if (/^PLACEMENT$/.test(k)) c.place = i; });
+        if ('code' in c && ('tot' in c || 'base' in c) && 'unit' in c) H = c;
+        return;
+      }
+      const get = k => k in H ? str(row[H[k]]) : '', code = get('code');
+      if (!code) return;                                          // part headings ("SINGLE Part"), blank lines, totals
+      const where = `${file} row ${r + 1}`, tot = num(get('tot')), base = num(get('base')), w = num(get('waste').replace('%', '')) || 0;
+      const per = tot > 0 ? tot : base > 0 ? base * (1 + w / 100) : null;
+      if (per === null) { warnings.push(`${where}: item ${code} has no consumption in the report - ignored.`); return; }
+      if (!B || !B.style) { warnings.push(`${where}: the report has no Style / Color block - ignored.`); return; }
+      hits++;
+      rows.push({ style: nk(B.style), code: nk(code), name: get('desc') || get('name'), line: null, gmt: nk(B.gmt), color: get('color'), per, unit: unitOf(get('unit')), waste: 0, wasteIncl: w, cut: num(get('cut')), erp: true, po: B.po, where, used: false });
+    });
+    return hits;
+  }
   function parseConsumption(sheets, file) {
     const rows = [], warnings = [], lengths = new Map();
     for (const sh of sheets) {
+      if (parseErpConsumption(sh, file, rows, warnings)) continue;
       let C = null, Z = null;
       sh.rows.forEach((row, r) => {
         const z = {};
@@ -332,7 +358,7 @@
           } else { v = convert(r.per, r.unit, u); if (v === null) { why = `Consumption file unit ${r.unit} cannot be changed to ${unit}`; return null; } }
           r.used = true; return { per: v, waste: r.waste, basis: 'Consumption file', text: `${r.per} ${r.unit}` };
         };
-        const items = [];
+        const items = [], cross = [];
         if (g.pk) {
           const r = own[0];
           if (r) items.push(fileUse(r));
@@ -343,6 +369,12 @@
         else for (const x of lines) {
           const r = pickRow(own, x);
           const v = r ? fileUse(r) : techPer(x.l, unit);
+          // pieces: with an ERP consumption file the tech pack count is still checked - both must agree
+          if (r && v && unit === 'Pcs') {
+            const t = techPer(x.l, unit);
+            if (t && Math.abs(t.per - v.per) > 1e-6) cross.push(`Consumption file says ${r.per} per garment but the tech pack count is ${t.per} (BOM line ${x.l.no})`);
+            else if (t) v.basis = 'Consumption file + tech pack';
+          }
           if (!v) { why = why || (unit === 'Cone' ? 'Thread consumption needed in the consumption file' : `Consumption in ${unit || '?'} needed in the consumption file`); items.push(null); }
           else {
             // one file row for a colour (no BOM line) covers all lines of that colour: count it once
@@ -385,6 +417,7 @@
             'PO GMT qty': gmt, 'Checked against': basis.join(' + ') + (lines.length ? ` (BOM line ${lines.map(x => x.l.no).join(', ')})` : '')
           });
           row['Item name'] = uniq(plist.map(p => p.bl.name).filter(Boolean)).join(' | ') || bl.name;
+          for (const t of cross) flag(row, 'CHECK', t);
           const others = uniq(plist.map(p => p.o)).filter(x => x !== o);
           for (const o2 of others) flag(row, 'CHECK', `The same item is also booked in ${o2.bk.ref} - quantities are added together`);
           if (uniq(plist.map(p => p.bl.unit)).length > 1) flag(row, 'NOT VERIFIED', `Booked in different units: ${uniq(plist.map(p => p.bl.unit)).join(', ')}`);
@@ -536,7 +569,10 @@
       o.counts = { defect: count('DEFECT'), check: count('CHECK'), unverified: count('NOT VERIFIED'), ok: o.rows.filter(r => r.Status === 'OK').length };
       o.verdict = o.counts.defect ? 'NOT READY' : o.counts.check || o.counts.unverified ? 'CONFIRM FIRST' : 'READY';
     }
-    const notes = [...M.warns, ...cons.warnings, ...cons.rows.filter(r => !r.used).map(r => `${r.where}: not used (no booked item matches this style / item).`)];
+    // the same style / color / item in two consumption files with different values
+    const seen = new Map(), clash = [];
+    for (const r of cons.rows) { if (!r.erp) continue; const k = [r.style, r.gmt, r.code, nk(r.color)].join('|'), o = seen.get(k); if (!o) seen.set(k, r); else if (Math.abs(o.per - r.per) > 1e-6) clash.push(`${r.where} and ${o.where}: style ${r.style} item ${r.code} has two different consumptions (${r.per} / ${o.per}) - the first one is used.`); }
+    const notes = [...M.warns, ...cons.warnings, ...clash, ...cons.rows.filter(r => !r.used).map(r => `${r.where}: not used (no booked item matches this style / item).`)];
     return { files: out, uncovered, notes, matched, options: opt };
   }
 
